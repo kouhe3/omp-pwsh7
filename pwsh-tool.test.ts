@@ -1701,21 +1701,15 @@ test("renderCall survives a non-string intent from the streamed args", () => {
 
 test("rejects an instance name whose control characters could alias another pool key", async () => {
   // Pool keys are built from the instance name; a newline could make distinct
-  // names collide onto one process and share its state.
-  const pool = {
-    getOrCreate: () => {
-      throw new Error("pool touched for an invalid session key");
-    },
-    restart: async () => {
-      throw new Error("pool touched for an invalid session key");
-    },
-    pidFor: () => [] as number[],
-  };
+  // names collide onto one process and share its state. The pool owns the rule
+  // and rejects before any process is spawned.
+  const pool = new PwshSessionPool();
   const result = await runPwsh(
     { command: "Write-Output 1", instance: "a\nb", cwd: process.cwd() },
-    pool as never,
+    pool,
   );
 
   expect(result.isError).toBe(true);
   expect(result.text).toContain("control characters");
+  pool.disposeAll();
 });

@@ -14,6 +14,7 @@ import {
   type PwshRunOptions,
   type PwshRunResult,
   type PwshSessionPool,
+  type SessionHost,
 } from "./session";
 
 /** A command that never finishes on its own — only an abort or the test ends it. */
@@ -23,6 +24,9 @@ const pending = <T>() => new Promise<T>(() => {});
 const OK: PwshRunResult = {
   response: { id: 1, output: "done", exitCode: 0 },
 };
+
+/** One-shot keys are unique across the whole pool, as they are in `session.ts`. */
+let fakeOneShotSeq = 0;
 
 interface FakeApiOptions {
   /** Settles the command; defaults to a command only an abort can end. */
@@ -68,23 +72,28 @@ function fakeApi(options: FakeApiOptions = {}) {
     disposed,
     emit: (text: string) => sink?.(text),
     api: {
-      getOrCreate: (key: string) => {
+      acquire: async ({ cwd, instance, restart }) => {
+        if (instance === undefined) {
+          const key = `auto:${++fakeOneShotSeq}`;
+          keys.push(key);
+          return { key, session, created: false, ephemeral: true };
+        }
+        const key = namedInstanceKey(instance);
         keys.push(key);
-        return session;
-      },
-      restart: async () => session,
-      dispose: (key: string) => {
-        disposed.push(key);
-      },
-      pidFor: () => [4242],
-      named: (name: string, cwd: string) => {
-        const key = namedInstanceKey(name);
-        keys.push(key);
-        let snapshot = instances.get(name);
+        if (restart) {
+          return {
+            key,
+            session,
+            created: false,
+            previousPid: 1111,
+            ephemeral: false,
+          };
+        }
+        let snapshot = instances.get(instance);
         const created = snapshot === undefined;
         if (!snapshot) {
           snapshot = {
-            name,
+            name: instance,
             key,
             cwd,
             pid: 4242,
@@ -93,22 +102,15 @@ function fakeApi(options: FakeApiOptions = {}) {
             createdAt: Date.now(),
             lastUsedAt: Date.now(),
           };
-          instances.set(name, snapshot);
+          instances.set(instance, snapshot);
         }
-        return { session, created, key };
+        return { key, session, created, ephemeral: false };
       },
-      instance: (name: string) => instances.get(name),
-      listInstances: () => [...instances.values()],
-      killInstance: (name: string) => {
-        const snapshot = instances.get(name);
-        instances.delete(name);
-        return snapshot;
+      pidFor: () => [4242],
+      dispose: (key: string) => {
+        disposed.push(key);
       },
-      restartInstance: async (name: string) => {
-        keys.push(namedInstanceKey(name));
-        return { session, previousPid: 1111, created: false };
-      },
-    },
+    } satisfies SessionHost,
   };
 }
 

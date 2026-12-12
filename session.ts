@@ -50,6 +50,49 @@ export interface PwshRunResult {
   partialOutput?: string;
 }
 
+/** The session surface a foreground call drives; `PwshSession` satisfies it. */
+export interface PwshSessionLike {
+  readonly pid: number | undefined;
+  readonly dead: boolean;
+  run(
+    request: Omit<PwshRequest, "id">,
+    options?: PwshRunOptions,
+  ): Promise<PwshRunResult>;
+}
+
+/** What a caller asks for: a one-shot session, a named instance, or its rebuild. */
+export interface SessionAcquisition {
+  cwd: string;
+  /** Named instance to use; omitted acquires a private one-shot session. */
+  instance?: string;
+  /** Rebuild the named instance before handing it over. */
+  restart?: boolean;
+}
+
+/** The session a caller got, plus the facts its result has to report. */
+export interface AcquiredSession {
+  /** Pool key the session lives under; one-shot keys are private to the call. */
+  key: string;
+  session: PwshSessionLike;
+  /** The named instance did not exist and was created by this acquisition. */
+  created: boolean;
+  /** Live pid of the process being rebuilt, for a restart. */
+  previousPid?: number;
+  /** The session is private to this call and must be dropped when it settles. */
+  ephemeral: boolean;
+}
+
+/**
+ * The acquisition seam a foreground call uses. `PwshSessionPool` is the
+ * production adapter; tests implement the same three operations without
+ * spawning a process.
+ */
+export interface SessionHost {
+  acquire(options: SessionAcquisition): Promise<AcquiredSession>;
+  pidFor(key: string): readonly number[];
+  dispose(key: string, options?: { tree?: boolean }): void;
+}
+
 /** Path to the runner script, cached on disk next to the extension. */
 function runnerScriptPath(): string {
   // Resolve relative to this module: extensions/pwsh7/session.ts -> runner.ps1
@@ -490,6 +533,37 @@ export class PwshSession {
 /** Named instances alive at once; the next name past this is rejected. */
 export const MAX_NAMED_INSTANCES = 8;
 
+/**
+ * Control characters must never reach a pool key: a newline in `cwd` or an
+ * instance name would let distinct inputs collide onto one process, silently
+ * sharing its variables, modules, and location. Reject rather than escape —
+ * escaping would mangle every Windows path, and an instance name has no
+ * legitimate control characters.
+ */
+const SESSION_KEY_CONTROL_RE = /[\x00-\x1F\x7F]/;
+
+/** Reason `cwd`/`instance` cannot form a distinct pool key, or undefined when clean. */
+function sessionKeyInputError(
+  cwd: string,
+  instance?: string,
+): string | undefined {
+  if (SESSION_KEY_CONTROL_RE.test(cwd)) {
+    return `cwd may not contain control characters: ${JSON.stringify(cwd)}`;
+  }
+  if (instance !== undefined && SESSION_KEY_CONTROL_RE.test(instance)) {
+    return `instance may not contain control characters: ${JSON.stringify(instance)}`;
+  }
+  return undefined;
+}
+
+/**
+ * Counter behind the private session keys of one-shot calls. Each gets its own
+ * key — and so its own process, started fresh and dropped when the command
+ * settles — so nothing carries over between calls and a backgrounded command
+ * cannot block a later one.
+ */
+let oneShotSessionSeq = 0;
+
 /** Pool key for a named instance; one-shot keys use `auto:` and jobs `async:`. */
 export function namedInstanceKey(name: string): string {
   return `instance:${name}`;
@@ -510,7 +584,7 @@ export interface PwshInstanceSnapshot {
 }
 
 /** Pool of sessions keyed by pool key, plus the named-instance registry. */
-export class PwshSessionPool {
+export class PwshSessionPool implements SessionHost {
   #sessions = new Map<string, PwshSession>();
   #named = new Map<
     string,
@@ -522,6 +596,46 @@ export class PwshSessionPool {
   constructor(options: { pwshPath?: string; runnerPath?: string } = {}) {
     this.#pwshPath = resolvePwshExecutable(options.pwshPath);
     this.#runnerPath = options.runnerPath ?? runnerScriptPath();
+  }
+
+  /**
+   * Resolve the session for one foreground call: a private one-shot session, a
+   * named instance, or a named instance rebuilt in place. The rules — key
+   * shape, cwd pinning, the instance cap — live here, not at each call site.
+   */
+  async acquire({
+    cwd,
+    instance,
+    restart,
+  }: SessionAcquisition): Promise<AcquiredSession> {
+    const inputError = sessionKeyInputError(cwd, instance);
+    if (inputError) throw new Error(inputError);
+    if (instance === undefined) {
+      const key = `auto:${++oneShotSessionSeq}`;
+      return {
+        key,
+        session: this.getOrCreate(key, cwd),
+        created: false,
+        ephemeral: true,
+      };
+    }
+    if (restart) {
+      const restarted = await this.restartInstance(instance, cwd);
+      return {
+        key: namedInstanceKey(instance),
+        session: restarted.session,
+        created: restarted.created,
+        previousPid: restarted.previousPid,
+        ephemeral: false,
+      };
+    }
+    const named = this.named(instance, cwd);
+    return {
+      key: named.key,
+      session: named.session,
+      created: named.created,
+      ephemeral: false,
+    };
   }
 
   getOrCreate(key: string, cwd?: string): PwshSession {
@@ -544,6 +658,8 @@ export class PwshSessionPool {
     name: string,
     cwd: string,
   ): { session: PwshSession; created: boolean; key: string } {
+    const inputError = sessionKeyInputError(cwd, name);
+    if (inputError) throw new Error(inputError);
     const key = namedInstanceKey(name);
     let entry = this.#named.get(name);
     if (!entry) {
@@ -603,6 +719,8 @@ export class PwshSessionPool {
     name: string,
     cwd: string,
   ): Promise<{ session: PwshSession; previousPid?: number; created: boolean }> {
+    const inputError = sessionKeyInputError(cwd, name);
+    if (inputError) throw new Error(inputError);
     const key = namedInstanceKey(name);
     const entry = this.#named.get(name);
     if (!entry) {

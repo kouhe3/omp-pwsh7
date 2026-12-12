@@ -30,8 +30,8 @@ import {
 import {
   PwshSessionPool,
   namedInstanceKey,
-  type PwshInstanceSnapshot,
-  type PwshRunResult,
+  type AcquiredSession,
+  type SessionHost,
 } from "./session";
 import {
   HostPwshJobs,
@@ -163,93 +163,10 @@ export interface PwshDetails {
   lastOutputAt?: number;
 }
 
-interface SessionLike {
-  readonly pid: number | undefined;
-  readonly dead: boolean;
-  run(
-    req: {
-      code: string;
-      env?: Record<string, string>;
-      width?: number;
-      format?: "text" | "json";
-    },
-    opts: {
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      onChunk?: (text: string) => void;
-    },
-  ): Promise<PwshRunResult>;
-}
-
-interface PwshApi {
-  getOrCreate(key: string, cwd?: string): SessionLike;
-  /** Kill and rebuild the session for `key`, returning the fresh one. */
-  restart(key: string, cwd?: string): Promise<SessionLike>;
-  /**
-   * Drop a pooled session. `tree` (the default) kills its whole process tree;
-   * `{ tree: false }` retires the runner and detaches its children, which is
-   * what the one-shot path does once a command has finished.
-   */
-  dispose(key: string, options?: { tree?: boolean }): void;
-  /** Live pid(s) of the pooled session for `key`; empty when it has none. */
-  pidFor(key: string): readonly number[];
-  /** Get or create a named instance; throws on the cap or a cwd mismatch. */
-  named?(
-    name: string,
-    cwd: string,
-  ): { session: SessionLike; created: boolean; key: string };
-  /** Snapshot of one named instance, or undefined when the name is unknown. */
-  instance?(name: string): PwshInstanceSnapshot | undefined;
-  /** Every named instance, oldest first. */
-  listInstances?(): readonly PwshInstanceSnapshot[];
-  /** Kill a named instance's process tree and forget the name. */
-  killInstance?(name: string): PwshInstanceSnapshot | undefined;
-  /** Restart a named instance, optionally moving it to `cwd`. */
-  restartInstance?(
-    name: string,
-    cwd: string,
-  ): Promise<{
-    session: SessionLike;
-    previousPid?: number;
-    created: boolean;
-  }>;
-}
-
-/**
- * Control characters that must never reach a pool key: a newline in `cwd` or an
- * instance name would let distinct inputs collide onto one process, silently
- * sharing its variables, modules, and location. Reject rather than escape —
- * escaping would mangle every Windows path, and an instance name has no
- * legitimate control characters.
- */
-const SESSION_KEY_CONTROL_RE = /[\x00-\x1F\x7F]/;
-
-/**
- * Counter behind the private session keys of one-shot calls. Each gets its own
- * key — and so its own process, started fresh and dropped when the command
- * settles — so nothing carries over between calls and a backgrounded command
- * cannot block a later one.
- */
-let oneShotSessionSeq = 0;
-
 /** Trimmed instance name, or undefined for a one-shot call. */
 function normalizeInstanceName(value: string | undefined): string | undefined {
   const name = value?.trim();
   return name ? name : undefined;
-}
-
-/** Reason `cwd`/`instance` cannot form a distinct pool key, or undefined when clean. */
-function sessionKeyInputError(
-  cwd: string,
-  instance?: string,
-): string | undefined {
-  if (SESSION_KEY_CONTROL_RE.test(cwd)) {
-    return `cwd may not contain control characters: ${JSON.stringify(cwd)}`;
-  }
-  if (instance !== undefined && SESSION_KEY_CONTROL_RE.test(instance)) {
-    return `instance may not contain control characters: ${JSON.stringify(instance)}`;
-  }
-  return undefined;
 }
 
 type PwshUpdate = {
@@ -297,7 +214,7 @@ export interface PwshAutoBackground {
 /** Core execute body - split out for smoke tests. */
 export async function runPwsh(
   params: PwshParams,
-  api: PwshApi,
+  sessions: SessionHost,
   onUpdate?: (update: PwshUpdate) => void,
   signal?: AbortSignal,
   autoBackground?: PwshAutoBackground,
@@ -323,14 +240,6 @@ export async function runPwsh(
     return {
       text: error,
       details: emptyDetails(params, cwd, error),
-      isError: true,
-    };
-  }
-  const keyError = sessionKeyInputError(cwd, instance);
-  if (keyError) {
-    return {
-      text: keyError,
-      details: emptyDetails(params, cwd, keyError),
       isError: true,
     };
   }
@@ -367,46 +276,38 @@ export async function runPwsh(
   const timeoutSec = normalizeTimeout(params.timeout);
   const width = normalizeWidth(params.width);
   const format = params.format === "json" ? "json" : "text";
-  const sessionKey =
-    instance === undefined
-      ? `auto:${++oneShotSessionSeq}`
-      : namedInstanceKey(instance);
+
+  let acquired: AcquiredSession;
+  try {
+    acquired = await sessions.acquire({
+      cwd,
+      instance,
+      restart: params.restart,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return {
+      text: error,
+      details: emptyDetails(params, cwd, error),
+      isError: true,
+    };
+  }
+  const {
+    session,
+    key: sessionKey,
+    created,
+    previousPid,
+    ephemeral,
+  } = acquired;
   const details: PwshDetails = {
     cwd,
     sessionKey,
     instance,
-    ephemeral: instance === undefined,
+    ephemeral,
     format,
     timeoutSec,
     wallTimeMs: 0,
   };
-
-  let previousPid: number | undefined;
-  let created = false;
-  let session: SessionLike;
-  try {
-    if (instance === undefined) {
-      session = api.getOrCreate(sessionKey, cwd);
-    } else if (params.restart) {
-      if (!api.restartInstance) {
-        const error = "Named instances are not supported by this host.";
-        return { text: error, details, isError: true };
-      }
-      const restarted = await api.restartInstance(instance, cwd);
-      session = restarted.session;
-      previousPid = restarted.previousPid;
-      created = restarted.created;
-    } else {
-      if (!api.named) {
-        const error = "Named instances are not supported by this host.";
-        return { text: error, details, isError: true };
-      }
-      session = api.named(instance, cwd).session;
-    }
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    return { text: error, details, isError: true };
-  }
 
   // Restart-only call, under the same truthiness test as the guard above: with
   // no command there is nothing left to report but the process swap.
@@ -531,12 +432,12 @@ export async function runPwsh(
     .then(
       (res) => {
         details.pid = session.pid;
-        if (instance === undefined) api.dispose(sessionKey, { tree: false });
+        if (ephemeral) sessions.dispose(sessionKey, { tree: false });
         return res;
       },
       (error: unknown) => {
         details.pid = session.pid;
-        if (instance === undefined) api.dispose(sessionKey, { tree: false });
+        if (ephemeral) sessions.dispose(sessionKey, { tree: false });
         throw error;
       },
     );
@@ -600,7 +501,7 @@ export async function runPwsh(
         // teardown): a later turn abort must not kill a background command.
         unbridgeAbort();
         details.wallTimeMs = Date.now() - started;
-        const pids = api.pidFor(job.sessionKey);
+        const pids = sessions.pidFor(job.sessionKey);
         const jobState = jobDetails(job, params, cwd, "", pids);
         jobState.steered = waited.outcome === "steer";
         return {
