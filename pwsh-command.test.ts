@@ -6,13 +6,10 @@ import {
   PWSH_COMMAND_USAGE,
   formatBackgroundReport,
   formatDurationMs,
-  formatInstanceReport,
-  formatInstancesReport,
   formatThresholdReport,
   parsePwshCommand,
   pwshArgumentCompletions,
 } from "./command";
-import type { PwshJob } from "./job";
 import {
   AUTO_BACKGROUND_ENABLED_ID,
   AUTO_BACKGROUND_THRESHOLD_ID,
@@ -172,45 +169,6 @@ test("reports name the background policy, the threshold, and the layer", () => {
   });
   expect(dormant).toContain("Auto-backgrounding is off");
   expect(dormant).toContain("source: global");
-});
-
-test("the instance roster reports state, holder, and pid", () => {
-  expect(formatInstancesReport([])).toContain("No named pwsh instances");
-  const now = 100_000;
-  const instance = {
-    name: "build",
-    key: "instance:build",
-    cwd: "C:/work",
-    pid: 42,
-    state: "running" as const,
-    dead: false,
-    createdAt: now - 60_000,
-    lastUsedAt: now - 5_000,
-  };
-  const job = {
-    id: "pwsh_1",
-    command: "dotnet build",
-    sessionKey: "instance:build",
-    instance: "build",
-    ephemeral: false,
-    cwd: "C:/work",
-    startTime: now,
-    timeoutSec: 300,
-    status: "running",
-    output: "",
-    abortController: new AbortController(),
-    settled: Promise.resolve(undefined as never),
-  } satisfies PwshJob;
-
-  const list = formatInstancesReport([instance], [job], now);
-  expect(list).toContain("Named pwsh instances (1/8)");
-  expect(list).toContain("build — running (job pwsh_1), pid 42, C:/work");
-  expect(list).toContain("last used 5s ago");
-
-  const info = formatInstanceReport(instance, job, now);
-  expect(info).toContain("Instance 'build'");
-  expect(info).toContain("state: running (job pwsh_1)");
-  expect(info).toContain("created: 1m ago");
 });
 
 test("completions cover the whole surface", () => {

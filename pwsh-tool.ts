@@ -60,12 +60,15 @@ import {
   PWSH_COMMAND_USAGE,
   SETTINGS_UNAVAILABLE_TEXT,
   formatBackgroundReport,
-  formatInstanceReport,
-  formatInstancesReport,
   formatThresholdReport,
   parsePwshCommand,
   pwshArgumentCompletions,
 } from "./command";
+import {
+  busyInstanceText,
+  holderFor,
+  runInstanceVerb,
+} from "./instances";
 import {
   describeAutoBackground,
   readAutoBackgroundSettings,
@@ -618,12 +621,12 @@ export async function runPwsh(
   details.wallTimeMs = wallTimeMs;
 
   if (runResult.busy) {
-    const holder = runningJobFor(autoBackground?.runtime, sessionKey);
+    const holder = holderFor(autoBackground?.runtime, sessionKey);
     const who = holder ? `job '${holder.id}'` : "another command";
     const text =
       instance === undefined
         ? `Session busy (${who} is still running); retry later`
-        : `Instance '${instance}' is busy with ${who}; wait for it, kill the job, or use another instance`;
+        : busyInstanceText(instance, holder);
     return {
       text,
       details,
@@ -727,16 +730,6 @@ function emptyDetails(
     error,
     wallTimeMs: 0,
   };
-}
-
-/** Running job that currently owns `sessionKey`, when the runtime can tell. */
-function runningJobFor(
-  runtime: PwshJobsRuntime | undefined,
-  sessionKey: string,
-): PwshJob | undefined {
-  return runtime
-    ?.listJobs()
-    .find((job) => job.status === "running" && job.sessionKey === sessionKey);
 }
 
 function normalizeTimeout(value: number | undefined): number {
@@ -994,22 +987,19 @@ function installJobsUi(pi: ExtensionAPI): void {
         const scope = settingsScopeOf(pi);
         const notify = (text: string) => ctx.ui.notify(text, "info");
         const manager = getJobManager(undefined, ctx);
-        const holderFor = (key: string) =>
-          manager
-            .listJobs()
-            .find(
-              (job) => job.status === "running" && job.sessionKey === key,
-            );
         switch (command.kind) {
           case "jobs":
             {
               const jobs = manager.listJobs();
+              const roster = await runInstanceVerb(getPool(), manager, {
+                kind: "list",
+              });
               notify(
                 [
                   jobsReport(jobs, Date.now(), (job) =>
                     manager.pidsFor(job),
                   ),
-                  formatInstancesReport(getPool().listInstances(), jobs),
+                  roster.text,
                 ].join("\n\n"),
               );
             }
@@ -1037,72 +1027,40 @@ function installJobsUi(pi: ExtensionAPI): void {
             return;
           case "instances":
             notify(
-              formatInstancesReport(
-                getPool().listInstances(),
-                manager.listJobs(),
-              ),
+              (await runInstanceVerb(getPool(), manager, { kind: "list" }))
+                .text,
             );
             return;
-          case "info": {
-            const instance = getPool().instance(command.name);
-            if (!instance) {
-              notify(
-                `Instance '${command.name}' does not exist. Named instances are created by a tool call that passes instance: "${command.name}".`,
-              );
-              return;
-            }
-            notify(formatInstanceReport(instance, holderFor(instance.key)));
-            return;
-          }
-          case "killInstance": {
-            const instance = getPool().instance(command.name);
-            if (!instance) {
-              notify(`Instance '${command.name}' does not exist.`);
-              return;
-            }
-            if (instance.state === "running") {
-              const holder = holderFor(instance.key);
-              notify(
-                `Instance '${command.name}' is running ${holder ? `job '${holder.id}'` : "a foreground command"}; wait for it or kill the job first.`,
-              );
-              return;
-            }
-            const killed = getPool().killInstance(command.name);
+          case "info":
             notify(
-              killed
-                ? `Killed instance '${command.name}' (pid ${killed.pid ?? "gone"}).`
-                : `Instance '${command.name}' does not exist.`,
+              (
+                await runInstanceVerb(getPool(), manager, {
+                  kind: "info",
+                  name: command.name,
+                })
+              ).text,
             );
             return;
-          }
-          case "restartInstance": {
-            const instance = getPool().instance(command.name);
-            if (!instance) {
-              notify(
-                `Instance '${command.name}' does not exist. Create it with a tool call that passes instance: "${command.name}".`,
-              );
-              return;
-            }
-            if (instance.state === "running") {
-              const holder = holderFor(instance.key);
-              notify(
-                `Instance '${command.name}' is running ${holder ? `job '${holder.id}'` : "a foreground command"}; wait for it before restarting.`,
-              );
-              return;
-            }
-            const restarted = await getPool().restartInstance(
-              command.name,
-              instance.cwd,
-            );
-            const transition =
-              restarted.previousPid == null
-                ? `pid ${restarted.session.pid}`
-                : `pid ${restarted.previousPid} → ${restarted.session.pid}`;
+          case "killInstance":
             notify(
-              `Restarted instance '${command.name}' (${transition}). State (variables, modules, location) was reset.`,
+              (
+                await runInstanceVerb(getPool(), manager, {
+                  kind: "kill",
+                  name: command.name,
+                })
+              ).text,
             );
             return;
-          }
+          case "restartInstance":
+            notify(
+              (
+                await runInstanceVerb(getPool(), manager, {
+                  kind: "restart",
+                  name: command.name,
+                })
+              ).text,
+            );
+            return;
           case "showBackground":
           case "setBackground": {
             if (
@@ -1285,11 +1243,12 @@ export function definePwshTool(pi: ExtensionAPI) {
             "action 'instances' lists instances and does not take a jobId.";
           return toolText(err, emptyDetails(params, cwd, err), true);
         }
-        const text = formatInstancesReport(
-          pool.listInstances(),
-          jm.listJobs(),
+        const result = await runInstanceVerb(pool, jm, { kind: "list" });
+        return toolText(
+          result.text,
+          emptyDetails(params, cwd, result.isError ? result.text : ""),
+          result.isError,
         );
-        return toolText(text, emptyDetails(params, cwd, ""));
       }
 
       // action: "info" / "kill" / "restart" with an instance — management
@@ -1312,48 +1271,22 @@ export function definePwshTool(pi: ExtensionAPI) {
           const err = `Missing instance for action '${params.action}'.`;
           return toolText(err, emptyDetails(params, cwd, err), true);
         }
-        const snapshot = pool.instance?.(instance);
-        if (!snapshot) {
-          const err = `Instance '${instance}' does not exist. Named instances are created by a call that passes instance: "${instance}" with a command.`;
-          return toolText(err, emptyDetails(params, cwd, err), true);
-        }
-        const holder = runningJobFor(jm, snapshot.key);
-        if (params.action === "info") {
-          return toolText(
-            formatInstanceReport(snapshot, holder),
-            { ...emptyDetails(params, cwd, ""), pid: snapshot.pid },
-          );
-        }
-        if (snapshot.state === "running") {
-          const who = holder ? `job '${holder.id}'` : "another command";
-          const err = `Instance '${instance}' is running ${who}; wait for it or kill the job first.`;
-          return toolText(err, emptyDetails(params, cwd, err), true);
-        }
-        if (params.action === "kill") {
-          const killed = pool.killInstance?.(instance);
-          const text = killed
-            ? `Killed instance '${instance}' (pid ${killed.pid ?? "gone"}). The name is free; the next call that uses it starts a fresh instance.`
-            : `Instance '${instance}' does not exist.`;
-          return toolText(text, {
-            ...emptyDetails(params, cwd, ""),
-            pid: killed?.pid,
-          });
-        }
-        const restarted = await pool.restartInstance?.(instance, snapshot.cwd);
-        if (!restarted) {
-          const err = `Instance '${instance}' does not exist.`;
-          return toolText(err, emptyDetails(params, cwd, err), true);
-        }
-        const transition =
-          restarted.previousPid == null
-            ? `pid ${restarted.session.pid}`
-            : `pid ${restarted.previousPid} → ${restarted.session.pid}`;
+        const result = await runInstanceVerb(pool, jm, {
+          kind:
+            params.action === "info"
+              ? "info"
+              : params.action === "kill"
+                ? "kill"
+                : "restart",
+          name: instance,
+        });
         return toolText(
-          `Restarted instance '${instance}' (${transition}). State (variables, modules, location) was reset.`,
+          result.text,
           {
-            ...emptyDetails(params, cwd, ""),
-            pid: restarted.session.pid,
+            ...emptyDetails(params, cwd, result.isError ? result.text : ""),
+            pid: result.pid,
           },
+          result.isError,
         );
       }
 
@@ -1501,9 +1434,11 @@ export function definePwshTool(pi: ExtensionAPI) {
           }
           const snapshot = pool.instance(instance);
           if (snapshot?.state === "running") {
-            const holder = runningJobFor(jm, snapshot.key);
-            const err = `Instance '${instance}' is busy with ${holder ? `job '${holder.id}'` : "another command"}; wait for it or use another instance.`;
-            return toolText(err, emptyDetails(params, cwd, err), true);
+            const text = busyInstanceText(
+              instance,
+              holderFor(jm, snapshot.key),
+            );
+            return toolText(text, emptyDetails(params, cwd, text), true);
           }
         }
         const job = jm.startJob({

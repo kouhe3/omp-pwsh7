@@ -9,8 +9,6 @@
  * the switch and the threshold are edited here instead, writing the same global
  * config layer the panel writes.
  */
-import type { PwshJob } from "./job";
-import { MAX_NAMED_INSTANCES, type PwshInstanceSnapshot } from "./session";
 import type { AutoBackgroundReport } from "./settings";
 
 export type PwshCommand =
@@ -126,15 +124,6 @@ export function formatDurationMs(ms: number): string {
   return ms % 1_000 === 0 ? `${ms / 1_000}s` : `${ms}ms`;
 }
 
-/** Relative age for instance listings: `5s ago`, `2m ago`, `3.5h ago`. */
-function formatAgo(ms: number): string {
-  const sec = Math.max(0, Math.round(ms / 1000));
-  if (sec < 60) return `${sec}s ago`;
-  const min = Math.round(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  return `${(min / 60).toFixed(1)}h ago`;
-}
-
 /** How auto-backgrounding behaves, and where the setting came from. */
 export function formatBackgroundReport(report: AutoBackgroundReport): string {
   const source = report.provenance ? `\nsource: ${report.provenance}` : "";
@@ -148,58 +137,6 @@ export function formatThresholdReport(report: AutoBackgroundReport): string {
     ? "A foreground command still running after it moves to a background job and the call becomes steerable."
     : "Auto-backgrounding is off (/pwsh background on enables it).";
   return `pwsh auto-background threshold: ${formatDurationMs(report.settings.thresholdMs)}\n${effect}${source}`;
-}
-
-/** The named-instance roster, shared by the model's `action: "instances"` and `/pwsh instances`. */
-export function formatInstancesReport(
-  instances: readonly PwshInstanceSnapshot[],
-  jobs: readonly PwshJob[] = [],
-  now = Date.now(),
-): string {
-  if (instances.length === 0) {
-    return 'No named pwsh instances. Pass instance: "<name>" on a call to create one; unnamed calls are one-shot.';
-  }
-  const lines = [
-    `Named pwsh instances (${instances.length}/${MAX_NAMED_INSTANCES}):`,
-  ];
-  for (const instance of instances) {
-    const holder = jobs.find(
-      (job) => job.status === "running" && job.sessionKey === instance.key,
-    );
-    const state =
-      instance.state === "running"
-        ? `running (${holder ? `job ${holder.id}` : "foreground call"})`
-        : instance.dead
-          ? "idle, process dead (rebuilds empty on next use)"
-          : "idle";
-    const pid = instance.pid == null ? "" : `, pid ${instance.pid}`;
-    lines.push(
-      `  ${instance.name} — ${state}${pid}, ${instance.cwd}, last used ${formatAgo(now - instance.lastUsedAt)}`,
-    );
-  }
-  return lines.join("\n");
-}
-
-/** One instance's detail, for `action: "info"` and `/pwsh info`. */
-export function formatInstanceReport(
-  instance: PwshInstanceSnapshot,
-  job?: PwshJob,
-  now = Date.now(),
-): string {
-  const state =
-    instance.state === "running"
-      ? `running (${job ? `job ${job.id}` : "foreground call"})`
-      : instance.dead
-        ? "idle, process dead (rebuilds empty on next use)"
-        : "idle";
-  return [
-    `Instance '${instance.name}'`,
-    `  state: ${state}`,
-    `  pid: ${instance.pid ?? "none"}`,
-    `  cwd: ${instance.cwd}`,
-    `  created: ${formatAgo(now - instance.createdAt)}`,
-    `  last used: ${formatAgo(now - instance.lastUsedAt)}`,
-  ].join("\n");
 }
 
 /** Shown when the settings surface is unavailable, instead of a false save. */
