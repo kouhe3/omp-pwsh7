@@ -148,6 +148,7 @@ test("keeps the complete reported command tail visible after wrapping", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: ".",
           sessionKey: ".",
           format: "text",
@@ -740,7 +741,7 @@ test("a restart reports a fresh process that failed to start", async () => {
 
     expect(result.isError).toBe(true);
     expect(result.text).toContain("did not start");
-    expect(result.details.dead).toBe(true);
+    expect(result.details.state).toBe("dead");
   } finally {
     pool.disposeAll();
   }
@@ -1060,6 +1061,7 @@ test("wraps long output without replacing its tail with an ellipsis", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: ".",
           sessionKey: ".",
           format: "json",
@@ -1217,6 +1219,7 @@ test("prioritizes partial results over completed status", () => {
     .renderResult(
       {
         details: {
+          state: "running",
           cwd: ".",
           sessionKey: ".",
           format: "text",
@@ -1242,7 +1245,7 @@ test("renders the default timeout while partial details are incomplete", () => {
     .renderResult(
       {
         details: {
-          streaming: true,
+          state: "running",
           wallTimeMs: 1,
         } as never,
       },
@@ -1264,7 +1267,7 @@ test("a progress frame without a wall time reads 0.00s", () => {
   const tool = definePwshTool({ zod: zStub } as never);
   const rendered = tool
     .renderResult(
-      { details: { streaming: true } as never },
+      { details: { state: "running" } as never },
       { expanded: false, isPartial: true },
       theme,
       { command: "Start-Sleep 1" },
@@ -1359,6 +1362,7 @@ test("a multi-line intent cannot split a card row", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: "D:\\SessionCwd",
           sessionKey: "D:\\SessionCwd\n",
           format: "text" as const,
@@ -1425,6 +1429,7 @@ test("renderResult before details arrive shows cwd only when the call asked for 
 test("renderResult titles the merged card with the intent and no cwd the call did not ask for", () => {
   const tool = definePwshTool({ zod: zStub } as never);
   const details = {
+    state: "completed" as const,
     cwd: "D:\\SessionCwd",
     sessionKey: "D:\\SessionCwd\n",
     format: "text" as const,
@@ -1450,6 +1455,7 @@ test("renderResult titles the merged card with the intent and no cwd the call di
 
 /** Details of one finished foreground call, for merged-card title assertions. */
 const mergedDetails = {
+  state: "completed" as const,
   cwd: "D:\\SessionCwd",
   sessionKey: "D:\\SessionCwd\n",
   format: "text" as const,
@@ -1573,10 +1579,8 @@ test("a steered call shows the backgrounded-early notice in its card", () => {
       {
         details: {
           ...mergedDetails,
-          async: true,
+          state: "steered",
           jobId: "pwsh-1",
-          status: "running",
-          steered: true,
         },
       },
       { expanded: false, isPartial: false },
@@ -1601,10 +1605,9 @@ test("a cancelled call is an error card, not a completed one", () => {
         details: {
           ...mergedDetails,
           output: "partial\n",
-          cancelled: true,
+          state: "cancelled",
           exitCode: null,
         },
-        isError: true,
       },
       { expanded: false, isPartial: false },
       theme,
@@ -1654,6 +1657,7 @@ test("no card row is wider than the width the host handed the renderer", () => {
         .renderResult(
           {
             details: {
+              state: "completed",
               cwd: "D:\\SessionCwd",
               sessionKey: "D:\\SessionCwd\n",
               format: "text",

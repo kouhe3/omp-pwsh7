@@ -213,8 +213,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
     "its output is injected into the conversation as a follow-up",
   );
   expect(keys[0]?.startsWith("auto:")).toBe(true);
-  expect(result.details.async).toBe(true);
-  expect(result.details.status).toBe("running");
+  expect(result.details.state).toBe("running");
   const job = jobs.getJob(result.details.jobId ?? "");
   expect(job?.status).toBe("running");
   // `i` was stripped from the parameters, so the label comes from the resolver.
@@ -257,9 +256,8 @@ test("steering backgrounds early and keeps the command running", async () => {
   expect(result.text).toContain(
     "Backgrounded early to handle an incoming message",
   );
-  expect(result.details.status).toBe("running");
   // The card reads this to draw the same sentence bash shows in its Output pane.
-  expect(result.details.steered).toBe(true);
+  expect(result.details.state).toBe("steered");
   const job = jobs.getJob(result.details.jobId ?? "");
   expect(job?.status).toBe("running");
 
@@ -284,7 +282,7 @@ test("a cancellation kills the command instead of backgrounding it", async () =>
 
   expect(result.text).toContain("Command cancelled");
   expect(result.isError).toBe(true);
-  expect(result.details.cancelled).toBe(true);
+  expect(result.details.state).toBe("cancelled");
   expect(seen.signal?.aborted).toBe(true);
   expect(jobs.listJobs()).toHaveLength(0);
 });
@@ -309,7 +307,7 @@ test("no adoption slot falls back to waiting the command out", async () => {
   const result = await run;
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(result.details.exitCode).toBe(0);
 });
 
@@ -371,7 +369,7 @@ test("auto-backgrounding off keeps the plain foreground contract", async () => {
   const result = await run;
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(jobs.listJobs()).toHaveLength(0);
 });
 
@@ -424,7 +422,7 @@ test("one-shot calls isolate without a job runtime", async () => {
   );
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(keys[0]).toMatch(/^auto:\d+$/);
   expect(disposed).toEqual([keys[0]]);
 });

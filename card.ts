@@ -23,7 +23,7 @@ import {
   visibleWidth,
   wrap,
 } from "@oh-my-pi/pi-tui/text/width";
-import type { PwshDetails } from "./pwsh-tool";
+import type { PwshDetails, PwshState } from "./pwsh-tool";
 import { sanitizeTerminalText } from "./sanitize";
 import { highlightPowerShell } from "./syntax";
 
@@ -245,7 +245,6 @@ const PREVIEW_LINES_EXPANDED = 20;
 
 export interface PwshRenderResult {
   details?: PwshDetails;
-  isError?: boolean;
 }
 
 export interface PwshRenderOptions {
@@ -268,10 +267,64 @@ function jobTag(jobId: string | undefined): string {
   return ` [${sanitizeTerminalText(jobId).replace(/\s+/g, " ").trim()}]`;
 }
 
+/** Icon, tone, label, and extras for every settled outcome. */
+const OUTCOME_LOOK: Record<
+  Exclude<PwshState, "running" | "steered">,
+  {
+    glyph: StatusName;
+    tone: string;
+    label: string;
+    tag: boolean;
+    timing: boolean;
+  }
+> = {
+  cancelled: {
+    glyph: "aborted",
+    tone: "error",
+    label: "cancelled",
+    tag: true,
+    timing: false,
+  },
+  killed: {
+    glyph: "aborted",
+    tone: "error",
+    label: "killed",
+    tag: true,
+    timing: false,
+  },
+  timedOut: {
+    glyph: "warning",
+    tone: "warning",
+    label: "timed out",
+    tag: false,
+    timing: true,
+  },
+  dead: {
+    glyph: "error",
+    tone: "error",
+    label: "process died",
+    tag: false,
+    timing: true,
+  },
+  failed: {
+    glyph: "error",
+    tone: "error",
+    label: "failed",
+    tag: false,
+    timing: true,
+  },
+  completed: {
+    glyph: "success",
+    tone: "success",
+    label: "completed",
+    tag: false,
+    timing: true,
+  },
+};
+
 /** Status row: icon + state, exit code, timing and job id (state-aware). */
 function renderStatusLabel(
   d: PwshDetails,
-  isError: boolean,
   theme: Theme,
   isPartial = false,
 ): string {
@@ -283,46 +336,26 @@ function renderStatusLabel(
     ? (d.wallTimeMs / 1000).toFixed(2)
     : "0.00";
   const timing = `Wall: ${wall}s | Timeout: ${d.timeoutSec}s`;
-  if (d.async && d.status === "running") {
-    return state("running", "accent", `running${jobTag(d.jobId)}`);
+  if (d.state === "running" || d.state === "steered") {
+    const clock = isPartial ? `${dot(theme)}${timing}` : "";
+    return state(
+      "running",
+      "accent",
+      `running${jobTag(d.jobId)}${clock}`,
+    );
   }
-  if (d.status === "killed") {
-    return state("aborted", "error", `killed${jobTag(d.jobId)}`);
-  }
-  if (d.cancelled) {
-    return state("aborted", "error", `cancelled${jobTag(d.jobId)}`);
-  }
-  if (isPartial || d.streaming) {
-    return state("running", "accent", `running${dot(theme)}${timing}`);
-  }
-  const hasExitCode = d.exitCode != null && d.exitCode !== 0;
-  const isFailed = d.status === "failed";
-  const bad = isError || hasExitCode || isFailed;
-  const name: StatusName = d.dead
-    ? "error"
-    : d.timedOut
-      ? "warning"
-      : bad
-        ? "error"
-        : "success";
-  const label = d.dead
-    ? "process died"
-    : d.timedOut
-      ? "timed out"
-      : isFailed
-        ? "failed"
-        : bad
-          ? "error"
-          : "completed";
-  const color = d.dead
-    ? "error"
-    : d.timedOut
-      ? "warning"
-      : bad
-        ? "error"
-        : "success";
-  const exitText = hasExitCode ? `${dot(theme)}exit ${d.exitCode}` : "";
-  return state(name, color, `${label}${exitText}${dot(theme)}${timing}`);
+  const look = OUTCOME_LOOK[d.state];
+  const exitText =
+    look.timing && d.exitCode != null && d.exitCode !== 0
+      ? `${dot(theme)}exit ${d.exitCode}`
+      : "";
+  const tag = look.tag ? jobTag(d.jobId) : "";
+  const clock = look.timing ? `${dot(theme)}${timing}` : "";
+  return state(
+    look.glyph,
+    look.tone,
+    `${look.label}${tag}${exitText}${clock}`,
+  );
 }
 
 /** Command source lines shown before collapsing behind a ctrl+o hint. */
@@ -448,7 +481,7 @@ function renderBody(
   // The steering notice sits above the output and survives the empty-output
   // case: the card must say why a command that is still running stopped
   // streaming into it (bash renders the same sentence in its Output pane).
-  const noticeLines = d.steered
+  const noticeLines = d.state === "steered"
     ? wrapLines(theme.fg("warning", STEERED_NOTICE), bodyWidth)
     : [];
   // Output and error text come from the script, not from us: strip control
@@ -497,17 +530,16 @@ export function renderCard(
   width: number,
   command: string,
   details: PwshDetails,
-  options: PwshRenderOptions & PwshFrameOptions & { isError?: boolean } = {},
+  options: PwshRenderOptions & PwshFrameOptions = {},
 ): string[] {
   const expanded = options.expanded === true;
   const statusText = renderStatusLabel(
     details,
-    options.isError === true,
     theme,
     options.isPartial === true,
   );
   const bodyLines = renderBody(details, expanded, theme, width);
-  if (expanded && details.dead) {
+  if (expanded && details.state === "dead") {
     bodyLines.push(
       theme.fg(
         "dim",

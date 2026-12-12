@@ -36,6 +36,14 @@ _Avoid_: task, background process, async command
 一个 **Job** 的运行时记录（状态、输出、退出码、所属 **Session**）；**Job** 是身份，record 是当前事实。
 _Avoid_: job object, snapshot
 
+**Job status**:
+**Job record** 的生命周期字段：running / completed / failed / killed；timed out 与 died 是 failed 的细分，见 **Outcome**。
+_Avoid_: state（当指 job status 时）
+
+**Outcome**:
+一次 **Call** 或 **Job** 的单一终态：running / steered / cancelled / timedOut / dead / failed / killed / completed；**Card** 与面向模型的文本都从它派生。
+_Avoid_: result state, flag bag
+
 **Runtime**:
 持有 **Job record** 并负责列表、等待、取消与投递的模块；分 private（扩展自持）与 host-backed（宿主异步 job 管理器）两种。
 _Avoid_: manager, backend, provider

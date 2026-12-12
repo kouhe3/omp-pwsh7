@@ -208,8 +208,7 @@ test("starts an async job immediately without blocking and delivers result via s
   // Tool execution returns immediately with running state
   expect(res.content[0]?.text).toContain("Backgrounded as job");
   const details = res.details;
-  expect(details.async).toBe(true);
-  expect(details.status).toBe("running");
+  expect(details.state).toBe("running");
 
   // Await deterministic job settlement promise without using real wall-clock sleeps
   const job = getJobManager().getJob(jobId);
@@ -267,7 +266,7 @@ test("can inspect status and kill a running async job", async () => {
   );
 
   expect(statusRes.content[0]?.text).toContain(jobId);
-  expect(statusRes.details.status).toBe("running");
+  expect(statusRes.details.state).toBe("running");
 
   // Kill the job
   const killRes = await tool.execute(
@@ -281,7 +280,7 @@ test("can inspect status and kill a running async job", async () => {
   );
 
   expect(killRes.content[0]?.text).toContain("killed");
-  expect(killRes.details.status).toBe("killed");
+  expect(killRes.details.state).toBe("killed");
 
   // Verify ergonomic card rendering for running async job (Case 1: No body, direct status bottom)
   const runningRows = tool
@@ -420,7 +419,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
     undefined,
   );
   expect(statusRes.details.wallTimeMs).toBeGreaterThanOrEqual(0);
-  expect(statusRes.details.status).toBe("completed");
+  expect(statusRes.details.state).toBe("completed");
 
   // Attempt to kill already completed job
   const killAfterDone = await tool.execute(
@@ -432,7 +431,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
   expect(killAfterDone.content[0]?.text).toContain(
     "is not running (status: completed)",
   );
-  expect(killAfterDone.details.status).toBe("completed");
+  expect(killAfterDone.details.state).toBe("completed");
 });
 
 test("callLabel sanitizes multi-line jobId and prevents visual frame splitting", () => {
@@ -443,6 +442,7 @@ test("callLabel sanitizes multi-line jobId and prevents visual frame splitting",
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
@@ -498,14 +498,13 @@ test("strips control sequences from job output and error text in the card body",
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 12,
-          async: true,
           jobId: "pwsh_clean",
-          status: "completed",
           output: `before ${evil} after\n`,
         },
       },
@@ -529,14 +528,13 @@ test("strips control sequences from the jobId tag in the status row", () => {
     .renderResult(
       {
         details: {
+          state: "running",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 5,
-          async: true,
           jobId: evilJobId,
-          status: "running",
           command: "Start-Sleep 10",
           output: "",
         },
@@ -560,14 +558,13 @@ test("renders failed async job with failed indicator rather than false completed
     .renderResult(
       {
         details: {
+          state: "failed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 1500,
-          async: true,
           jobId: "pwsh_fail",
-          status: "failed",
         },
       },
       { expanded: false },
@@ -579,6 +576,32 @@ test("renders failed async job with failed indicator rather than false completed
   const card = rows.join("\n");
   expect(card).toContain("failed");
   expect(card).not.toContain("✓ completed");
+});
+
+test("renders a timed-out job as timed out, not failed", () => {
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      {
+        details: {
+          state: "timedOut",
+          cwd: process.cwd(),
+          sessionKey: "k",
+          format: "text",
+          timeoutSec: 1,
+          wallTimeMs: 1_200,
+          exitCode: null,
+        },
+      },
+      { expanded: false },
+      theme,
+      { jobId: "pwsh_slow", action: "status" },
+    )
+    .render(100);
+
+  const card = rows.join("\n");
+  expect(card).toContain("timed out");
+  expect(card).not.toContain("failed");
 });
 
 test("injects pi into existing jobManager singleton and sends completion", async () => {
@@ -727,7 +750,7 @@ test("action 'wait' blocks until the job settles and claims the result without a
   );
 
   // Terminal state proves the call blocked until settlement, not that it peeked.
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("wait-finished");
   // The explicit waiter returns the result itself; the auto-delivery must not
   // push the same output a second time as an aside.
@@ -746,7 +769,7 @@ test("a wait timeout detaches the waiter so a later completion still delivers", 
     undefined,
     undefined,
   );
-  expect(waitRes.details.status).toBe("running");
+  expect(waitRes.details.state).toBe("running");
   expect(waitRes.content[0]?.text).toContain("still running");
   expect(sentMessages.length).toBe(0);
 
@@ -820,7 +843,7 @@ test("abort signal interrupts 'wait' action and detaches waiter so later complet
   controller.abort();
   const waitRes = await waitPromise;
 
-  expect(waitRes.details.status).toBe("running");
+  expect(waitRes.details.state).toBe("running");
   expect(waitRes.content[0]?.text).toContain("Wait aborted");
   expect(waitRes.content[0]?.text).toContain("still running");
   expect(sentMessages.length).toBe(0);
@@ -843,7 +866,7 @@ test("action 'wait' with timeout: 0 waits indefinitely until job completion", as
     undefined,
   );
 
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("zero-timeout-finished");
   expect(sentMessages.length).toBe(0);
 });
@@ -875,7 +898,7 @@ test("action 'wait' on an already settled job returns the shared snapshot withou
   );
   expect(waitRes.content[0]?.text).toBe(statusRes.content[0]?.text);
   expect(waitRes.details).toEqual(statusRes.details);
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("settled-before-wait");
   expect(sentMessages.length).toBe(1);
 });
@@ -895,10 +918,29 @@ test("action 'wait' surfaces a failed job as an error result instead of an aside
 
   // The failure is the point of waiting: it must reach the model as isError,
   // and the suppressed aside must not re-deliver it.
-  expect(waitRes.details.status).toBe("failed");
+  expect(waitRes.details.state).toBe("failed");
   expect(waitRes.isError).toBe(true);
   expect(waitRes.content[0]?.text).toContain("boom-failed");
   expect(sentMessages.length).toBe(0);
+});
+
+test("a timed-out job settles as timed out, not just failed", async () => {
+  const { tool, startJob } = makeTool();
+  const { jobId } = await startJob("call_timeout_start", {
+    command: "Start-Sleep -Seconds 5",
+    timeout: 1,
+  });
+
+  const waited = await tool.execute(
+    "call_timeout_wait",
+    { jobId, action: "wait", timeout: 10 },
+    undefined,
+    undefined,
+  );
+
+  expect(waited.details.state).toBe("timedOut");
+  expect(waited.content[0]?.text).toContain("timed out");
+  expect(waited.isError).toBe(true);
 });
 
 test("a wait racing job-manager disposal reports the killed job instead of not-found", async () => {
@@ -919,7 +961,7 @@ test("a wait racing job-manager disposal reports the killed job instead of not-f
   resetJobManager();
   const waitRes = await waitPromise;
 
-  expect(waitRes.details.status).toBe("killed");
+  expect(waitRes.details.state).toBe("killed");
   expect(waitRes.isError).toBeFalsy();
   expect(waitRes.content[0]?.text).toContain(`Job '${jobId}'`);
 });
@@ -954,7 +996,7 @@ test("an async job that calls exit N fails with that code instead of reporting s
   );
 
   expect(waitRes.details.exitCode).toBe(4);
-  expect(waitRes.details.status).toBe("failed");
+  expect(waitRes.details.state).toBe("failed");
   expect(waitRes.isError).toBe(true);
   expect(waitRes.content[0]?.text).toContain("job-before-exit");
   expect(waitRes.content[0]?.text).toContain("Exit code: 4");
@@ -974,7 +1016,7 @@ test("an async job that calls exit 0 still reports success", async () => {
   );
 
   expect(waitRes.details.exitCode).toBe(0);
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.isError).toBeFalsy();
   expect(waitRes.content[0]?.text).toContain("zero-ok");
 });
@@ -1368,7 +1410,7 @@ test("async jobs run on a named instance and leave it alive", async () => {
     undefined,
     undefined,
   );
-  expect(waited.details.status).toBe("completed");
+  expect(waited.details.state).toBe("completed");
   expect(waited.details.instance).toBe(instance);
 
   const info = await tool.execute(

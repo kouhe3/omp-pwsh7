@@ -70,6 +70,10 @@ export interface PwshJob {
   /** When output last arrived; absent while the job has produced none. */
   lastOutputAt?: number;
   error?: string | null;
+  /** The run hit its deadline: still `failed`, but the card says "timed out". */
+  timedOut?: boolean;
+  /** The runner process died mid-run: still `failed`, but the card says so. */
+  dead?: boolean;
   intent?: string;
   /**
    * Late intent lookup. `i` is stripped from the tool's parameters before
@@ -178,12 +182,14 @@ export function finishPwshJob(
     }
     if (res.timedOut) {
       job.status = "failed";
+      job.timedOut = true;
       job.error = "Command timed out.";
       if (!job.output && res.partialOutput) job.output = res.partialOutput;
       return;
     }
     if (res.dead || res.error) {
       job.status = "failed";
+      if (res.dead) job.dead = true;
       job.error = res.error ?? "Subprocess failed.";
       if (!job.output && res.partialOutput) job.output = res.partialOutput;
       return;
@@ -543,6 +549,13 @@ export function jobLabel(job: PwshJob): string {
   return sanitizeTerminalText(job.command.split("\n", 1)[0]?.trim() || job.id);
 }
 
+/** Terminal word for a job: timeout and death read differently from `failed`. */
+export function jobOutcome(job: PwshJob): string {
+  if (job.timedOut) return "timed out";
+  if (job.dead) return "died";
+  return job.status;
+}
+
 /**
  * Completion text for one settled job: status, duration, exit code, output,
  * error. `maxChars` caps the inlined output — the private manager passes its
@@ -565,7 +578,7 @@ export function jobResultText(job: PwshJob, maxChars?: number): string {
     }
   }
   return [
-    `PowerShell background job '${job.id}' ${job.status} (${durationSec}s).`,
+    `PowerShell background job '${job.id}' ${jobOutcome(job)} (${durationSec}s).`,
     job.instance ? `Instance: ${job.instance}` : `Session: one-shot`,
     job.exitCode != null ? `Exit code: ${job.exitCode}` : undefined,
     outputSection,
@@ -602,7 +615,7 @@ function jobRow(job: PwshJob, now: number, pids: readonly number[]): string {
     facts.push(`last ${formatJobDuration(now - job.lastOutputAt)} ago`);
   }
   const target = job.instance ? ` on ${job.instance}` : "";
-  return `  ${JOB_MARKERS[job.status]} ${job.id} ${job.status}${target} ${facts.join(" · ")} — ${shown}`;
+  return `  ${JOB_MARKERS[job.status]} ${job.id} ${jobOutcome(job)}${target} ${facts.join(" · ")} — ${shown}`;
 }
 
 /**

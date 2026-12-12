@@ -45,9 +45,9 @@ import {
   MAX_JOB_OUTPUT_CHARS,
   PwshJobManager,
   appendPwshJobOutput,
+  jobOutcome,
   jobsReport,
   type PwshJob,
-  type PwshJobStatus,
   type PwshJobsRuntime,
 } from "./job";
 import {
@@ -130,7 +130,19 @@ export interface PwshParams {
   restart?: boolean;
 }
 
+/** The one outcome a card, a job snapshot, or a text body derives from. */
+export type PwshState =
+  | "running"
+  | "steered"
+  | "cancelled"
+  | "timedOut"
+  | "dead"
+  | "failed"
+  | "killed"
+  | "completed";
+
 export interface PwshDetails {
+  state: PwshState;
   cwd: string;
   sessionKey: string;
   /** Named instance the call ran on; absent for a one-shot session. */
@@ -140,19 +152,10 @@ export interface PwshDetails {
   format: "text" | "json";
   timeoutSec: number;
   exitCode?: number | null;
-  timedOut?: boolean;
-  dead?: boolean;
-  streaming?: boolean;
   error?: string | null;
   output?: string | null;
   wallTimeMs: number;
-  async?: boolean;
-  /** A steering interrupt detached this call into a background job. */
-  steered?: boolean;
-  /** The caller's abort stopped the command (Esc / cancel); `isError` is set. */
-  cancelled?: boolean;
   jobId?: string;
-  status?: PwshJobStatus;
   command?: string;
   /** Live pid of a running job's PowerShell process, when it has one. */
   pid?: number;
@@ -299,6 +302,7 @@ export async function runPwsh(
     ephemeral,
   } = acquired;
   const details: PwshDetails = {
+    state: "running",
     cwd,
     sessionKey,
     instance,
@@ -315,7 +319,7 @@ export async function runPwsh(
     details.pid = session.pid;
     if (session.dead || session.pid == null) {
       const error = "the fresh pwsh process did not start";
-      details.dead = true;
+      details.state = "dead";
       details.error = error;
       return {
         text: `Restarted instance '${instance}', but ${error}.`,
@@ -323,6 +327,7 @@ export async function runPwsh(
         isError: true,
       };
     }
+    details.state = "completed";
     const transition =
       previousPid == null
         ? `pid ${session.pid}`
@@ -398,7 +403,7 @@ export async function runPwsh(
         sessionKey,
         format,
         timeoutSec,
-        streaming: true,
+        state: "running",
         output: streamPreview,
         wallTimeMs: Date.now() - started,
       },
@@ -479,7 +484,7 @@ export async function runPwsh(
         details.wallTimeMs = Date.now() - started;
         const pids = sessions.pidFor(job.sessionKey);
         const jobState = jobDetails(job, params, cwd, "", pids);
-        jobState.steered = waited.outcome === "steer";
+        if (waited.outcome === "steer") jobState.state = "steered";
         return {
           text: autoBackgroundedText(job, waited.outcome === "steer", pids),
           details: jobState,
@@ -504,6 +509,7 @@ export async function runPwsh(
       instance === undefined
         ? `Session busy (${who} is still running); retry later`
         : busyInstanceText(instance, holder);
+    details.state = "failed";
     return {
       text,
       details,
@@ -511,7 +517,7 @@ export async function runPwsh(
     };
   }
   if (runResult.dead) {
-    details.dead = true;
+    details.state = "dead";
     details.error = runResult.error;
     details.output = runResult.partialOutput;
     return {
@@ -523,7 +529,7 @@ export async function runPwsh(
     };
   }
   if (runResult.timedOut) {
-    details.timedOut = true;
+    details.state = "timedOut";
     details.output = runResult.partialOutput;
     return {
       text: `Command timed out (${timeoutSec}s; process tree killed${instance === undefined ? "" : `; instance '${instance}' state was reset`})${runResult.partialOutput ? `\n${runResult.partialOutput}` : ""}`,
@@ -536,7 +542,7 @@ export async function runPwsh(
     // The loop's own steering/IRC reason, from the global symbol registry.
     const isMessageInterruption =
       signal?.reason === TOOL_INTERRUPT_ABORT_REASON;
-    details.cancelled = !isMessageInterruption;
+    details.state = "cancelled";
     const msg = isMessageInterruption
       ? "Command interrupted by message."
       : "Command cancelled.";
@@ -553,6 +559,10 @@ export async function runPwsh(
   details.exitCode = resp?.exitCode ?? null;
   details.error = resp?.error ?? null;
   details.output = resp?.output ?? null;
+  details.state =
+    resp?.error || (details.exitCode != null && details.exitCode !== 0)
+      ? "failed"
+      : "completed";
 
   // Full output passes through untruncated: the host's wrapToolWithMetaNotice
   // spill (tools.artifactSpillThreshold, default 50 KB) saves oversized
@@ -598,6 +608,7 @@ function emptyDetails(
 ): PwshDetails {
   const instance = normalizeInstanceName(params.instance);
   return {
+    state: error ? "failed" : "completed",
     cwd,
     sessionKey: instance === undefined ? "" : namedInstanceKey(instance),
     instance,
@@ -647,7 +658,7 @@ function jobSnapshotText(
   now = Date.now(),
 ): string {
   const durationSec = ((job.endTime ?? now) - job.startTime) / 1000;
-  const facts = [`${job.status}, ${durationSec.toFixed(1)}s`];
+  const facts = [`${jobOutcome(job)}, ${durationSec.toFixed(1)}s`];
   if (pids.length > 0) facts.push(`pid ${pids.join(", ")}`);
   return [
     `Job '${job.id}' (${facts.join(", ")})`,
@@ -673,7 +684,7 @@ function hostWaitText(job: PwshJob): string {
     1000
   ).toFixed(1);
   return [
-    `Job '${job.id}' ${job.status} in ${elapsedSec}s.`,
+    `Job '${job.id}' ${jobOutcome(job)} in ${elapsedSec}s.`,
     `Its output is delivered as a background result; re-read it with { jobId: "${job.id}" } if it is not in context.`,
   ].join("\n");
 }
@@ -733,12 +744,11 @@ function jobDetails(
 ): PwshDetails {
   return {
     ...emptyDetails(params, cwd, error),
+    state: stateOfJob(job),
     sessionKey: job.sessionKey,
     instance: job.instance,
     ephemeral: job.ephemeral,
-    async: true,
     jobId: job.id,
-    status: job.status,
     command: job.command,
     output: job.output,
     exitCode: job.exitCode,
@@ -748,6 +758,16 @@ function jobDetails(
     outputChars: job.outputChars ?? job.output.length,
     lastOutputAt: job.lastOutputAt,
   };
+}
+
+/** The card's outcome for one job record; the record's flags disambiguate. */
+function stateOfJob(job: PwshJob): PwshState {
+  if (job.status === "running") return "running";
+  if (job.status === "killed") return "killed";
+  if (job.status === "completed") return "completed";
+  if (job.dead) return "dead";
+  if (job.timedOut) return "timedOut";
+  return "failed";
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,10 +1364,9 @@ export function definePwshTool(pi: ExtensionAPI) {
 
         return toolText(text, {
           ...emptyDetails(params, cwd, ""),
+          state: "running",
           sessionKey: job.sessionKey,
-          async: true,
           jobId: job.id,
-          status: "running",
           command: job.command,
           output: "",
           timeoutSec: job.timeoutSec,
@@ -1436,7 +1455,6 @@ export function definePwshTool(pi: ExtensionAPI) {
             cwd: args?.cwd,
             expanded: options.expanded === true,
             isPartial: options.isPartial === true,
-            isError: result.isError === true,
           });
         },
       } satisfies ExtensionRows;
