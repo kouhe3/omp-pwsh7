@@ -45,7 +45,6 @@ import {
   MAX_JOB_OUTPUT_CHARS,
   PwshJobManager,
   appendPwshJobOutput,
-  finishPwshJob,
   jobsReport,
   type PwshJob,
   type PwshJobStatus,
@@ -358,7 +357,6 @@ export async function runPwsh(
   /** Output kept for the job record this call becomes when it backgrounds. */
   let backgroundOutput = "";
   let backgroundJob: PwshJob | undefined;
-  const backgroundSettled = Promise.withResolvers<PwshJob>();
   const progressSinks = new Set<(tail: string) => void>();
   /**
    * The run's own controller. A steering interrupt must leave the command
@@ -443,28 +441,6 @@ export async function runPwsh(
     );
 
   if (autoBg) {
-    // This continuation outlives the tool call once the command backgrounds:
-    // folding the outcome into the record is what its delivery reports.
-    void runPromise.then(
-      (res) => {
-        const job = backgroundJob;
-        if (!job) return;
-        finishPwshJob(job, res, runController.signal.aborted);
-        job.endTime = Date.now();
-        backgroundSettled.resolve(job);
-      },
-      // `session.run` resolves rather than rejecting, but a record must settle
-      // either way: a job stuck on `running` would never deliver its result.
-      (error: unknown) => {
-        const job = backgroundJob;
-        if (!job) return;
-        job.status = "failed";
-        job.error = error instanceof Error ? error.message : String(error);
-        job.endTime = Date.now();
-        backgroundSettled.resolve(job);
-      },
-    );
-
     const waitMs = resolveAutoBackgroundWaitMs(autoBg.thresholdMs, timeoutMs);
     const waited = await raceForegroundWait(runPromise, waitMs, signal);
     if (waited.outcome === "threshold" || waited.outcome === "steer") {
@@ -482,7 +458,7 @@ export async function runPwsh(
           intent: params.i,
           resolveIntent: autoBg.resolveIntent,
           abortController: runController,
-          settled: backgroundSettled.promise,
+          completion: runPromise,
           onProgress: (sink) => {
             progressSinks.add(sink);
             return () => {

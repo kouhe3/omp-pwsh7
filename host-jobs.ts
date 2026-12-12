@@ -30,9 +30,9 @@ import type {
 import {
   type AdoptJobOptions,
   DEFAULT_TIMEOUT_SEC,
+  JobTable,
   jobLabel,
   jobResultText,
-  pruneSettledJobs,
   runPwshJob,
   type PwshJob,
   type PwshJobsRuntime,
@@ -195,7 +195,7 @@ export function hostJobsReport(
 
 export class HostPwshJobs implements PwshJobsRuntime {
   readonly resultDelivery = "host" as const;
-  readonly #jobs = new Map<string, PwshJob>();
+  readonly #table: JobTable;
   readonly #asyncJobs: HostAsyncJobs;
   readonly #pool: PwshSessionPool;
   #jobsChanged?: () => void;
@@ -204,6 +204,14 @@ export class HostPwshJobs implements PwshJobsRuntime {
   constructor(asyncJobs: HostAsyncJobs, pool: PwshSessionPool) {
     this.#asyncJobs = asyncJobs;
     this.#pool = pool;
+    const table = new JobTable({
+      onChanged: () => this.#jobsChanged?.(),
+      onKilled: (job) => {
+        this.#asyncJobs.cancel(job.id);
+        this.#pool.dispose(job.sessionKey);
+      },
+    });
+    this.#table = table;
   }
 
   setJobsChangedListener(listener: (() => void) | undefined): void {
@@ -211,11 +219,11 @@ export class HostPwshJobs implements PwshJobsRuntime {
   }
 
   getJob(id: string): PwshJob | undefined {
-    return this.#jobs.get(id);
+    return this.#table.get(id);
   }
 
   listJobs(): PwshJob[] {
-    return Array.from(this.#jobs.values());
+    return this.#table.list();
   }
 
   pidsFor(job: PwshJob): readonly number[] {
@@ -229,26 +237,21 @@ export class HostPwshJobs implements PwshJobsRuntime {
     const sessionKey = options.instance
       ? namedInstanceKey(options.instance)
       : `async-host:${++this.#seq}`;
-    const timeoutSec = options.timeoutSec ?? DEFAULT_TIMEOUT_SEC;
-    const settled = Promise.withResolvers<PwshJob>();
-    const job: PwshJob = {
+    const job = this.#table.add({
       // Replaced by the host's job id below, and by the run context's id if the
       // manager starts the body before `register` returns.
       id: `pwsh_pending_${this.#seq}`,
       command: options.command,
+      cwd: options.cwd,
       sessionKey,
       instance: options.instance,
       ephemeral: options.instance === undefined,
-      cwd: options.cwd,
       startTime: Date.now(),
-      timeoutSec,
-      status: "running",
-      output: "",
+      timeoutSec: options.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
       intent: options.intent,
       resolveIntent: options.resolveIntent,
       abortController: controller,
-      settled: settled.promise,
-    };
+    });
 
     let id: string;
     try {
@@ -256,37 +259,29 @@ export class HostPwshJobs implements PwshJobsRuntime {
         "pwsh",
         jobLabel(job),
         async (ctx) => {
-          job.id = ctx.jobId;
+          this.#table.rekey(job, ctx.jobId);
           // Both signals matter: the host's (jobs-sheet cancel, session
           // shutdown) and ours (`kill` called before the host answered).
           const signal = AbortSignal.any([ctx.signal, controller.signal]);
-          try {
-            await runPwshJob(job, this.#pool, options, signal, () => {
-              const tail =
-                job.output.length > PROGRESS_TAIL_CHARS
-                  ? job.output.slice(-PROGRESS_TAIL_CHARS)
-                  : job.output;
-              void ctx
-                .reportProgress(tail, {
-                  output: tail,
-                  async: { state: "running", jobId: ctx.jobId, type: "pwsh" },
-                })
-                .catch(() => {});
-            });
-            // A cancelled job keeps the manager's `cancelled` status and its
-            // delivery suppressed; throwing is how the body reports that.
-            if (job.status === "killed") throw new Error("Cancelled.");
-            if (job.status === "failed") {
-              throw new Error(job.error ?? "PowerShell command failed.");
-            }
-            return jobResultText(job);
-          } finally {
-            settled.resolve(job);
-            // Each record keeps up to 1 MB of output; without this the map
-            // grows for the process lifetime (the private manager bounds it).
-            pruneSettledJobs(this.#jobs, () => false);
-            this.#jobsChanged?.();
+          await runPwshJob(this.#table, job, this.#pool, options, signal, () => {
+            const tail =
+              job.output.length > PROGRESS_TAIL_CHARS
+                ? job.output.slice(-PROGRESS_TAIL_CHARS)
+                : job.output;
+            void ctx
+              .reportProgress(tail, {
+                output: tail,
+                async: { state: "running", jobId: ctx.jobId, type: "pwsh" },
+              })
+              .catch(() => {});
+          });
+          // A cancelled job keeps the manager's `cancelled` status and its
+          // delivery suppressed; throwing is how the body reports that.
+          if (job.status === "killed") throw new Error("Cancelled.");
+          if (job.status === "failed") {
+            throw new Error(job.error ?? "PowerShell command failed.");
           }
+          return jobResultText(job);
         },
         {
           process: {
@@ -298,13 +293,12 @@ export class HostPwshJobs implements PwshJobsRuntime {
       );
     } catch (error) {
       // Registering can fail (session running-job cap). Nothing was queued, so
-      // the caller must not keep a record: drop the aborted controller's job.
+      // the caller must not keep a record.
       controller.abort();
+      this.#table.remove(job);
       throw error;
     }
-    job.id = id;
-    this.#jobs.set(id, job);
-    this.#jobsChanged?.();
+    this.#table.rekey(job, id);
     return job;
   }
 
@@ -316,24 +310,22 @@ export class HostPwshJobs implements PwshJobsRuntime {
    * then keeps waiting for its own command.
    */
   adoptJob(options: AdoptJobOptions): PwshJob | undefined {
-    const job: PwshJob = {
+    const job = this.#table.add({
       // Replaced by the host's id below, and by the run context's id if the
       // manager starts the body before `register` returns.
       id: `pwsh_pending_${++this.#seq}`,
       command: options.command,
+      cwd: options.cwd,
       sessionKey: options.sessionKey,
       instance: options.instance,
       ephemeral: options.ephemeral,
-      cwd: options.cwd,
       startTime: options.startTime,
       timeoutSec: options.timeoutSec,
-      status: "running",
       output: options.output,
       intent: options.intent,
       resolveIntent: options.resolveIntent,
       abortController: options.abortController,
-      settled: options.settled,
-    };
+    });
 
     let id: string;
     try {
@@ -341,7 +333,7 @@ export class HostPwshJobs implements PwshJobsRuntime {
         "pwsh",
         jobLabel(job),
         async (ctx) => {
-          job.id = ctx.jobId;
+          this.#table.rekey(job, ctx.jobId);
           const unsubscribe = options.onProgress((tail) => {
             void ctx
               .reportProgress(tail, {
@@ -360,12 +352,10 @@ export class HostPwshJobs implements PwshJobsRuntime {
           else
             ctx.signal.addEventListener("abort", mirrorAbort, { once: true });
           try {
-            await options.settled;
+            await job.settled;
           } finally {
             unsubscribe();
             ctx.signal.removeEventListener("abort", mirrorAbort);
-            pruneSettledJobs(this.#jobs, () => false);
-            this.#jobsChanged?.();
           }
           // A cancelled job keeps the manager's `cancelled` status and its
           // delivery suppressed; throwing is how the body reports that.
@@ -388,11 +378,15 @@ export class HostPwshJobs implements PwshJobsRuntime {
     } catch {
       // Registering fails at the running-job cap. Nothing was queued, so the
       // caller keeps its command and waits it out.
+      this.#table.remove(job);
       return undefined;
     }
-    job.id = id;
-    this.#jobs.set(id, job);
-    this.#jobsChanged?.();
+    this.#table.rekey(job, id);
+    void options.completion.then(
+      (res) =>
+        this.#table.settle(job, res, options.abortController.signal.aborted),
+      (error: unknown) => this.#table.fail(job, error),
+    );
     return job;
   }
 
@@ -401,16 +395,7 @@ export class HostPwshJobs implements PwshJobsRuntime {
    * no stray "command failed" delivery) and the jobs sheet sees the same state.
    */
   killJob(id: string): PwshJob | undefined {
-    const job = this.#jobs.get(id);
-    if (!job) return undefined;
-    if (job.status === "running") {
-      job.status = "killed";
-      job.abortController.abort();
-      this.#asyncJobs.cancel(id);
-      this.#pool.dispose(job.sessionKey);
-      this.#jobsChanged?.();
-    }
-    return job;
+    return this.#table.kill(id);
   }
 
   async waitJob(
@@ -418,47 +403,10 @@ export class HostPwshJobs implements PwshJobsRuntime {
     signal: AbortSignal | undefined,
     timeoutMs: number,
   ): Promise<{ job: PwshJob; outcome: PwshWaitOutcome } | undefined> {
-    const job = this.#jobs.get(id);
-    if (!job) return undefined;
-    if (job.status !== "running") return { job, outcome: "settled" };
-
-    let onAbort: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const aborted = new Promise<"aborted">((resolve) => {
-        if (signal?.aborted) {
-          resolve("aborted");
-          return;
-        }
-        if (!signal) return;
-        onAbort = () => resolve("aborted");
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-      const timedOut = new Promise<"timeout">((resolve) => {
-        if (!Number.isFinite(timeoutMs)) return;
-        timer = setTimeout(() => resolve("timeout"), Math.max(0, timeoutMs));
-      });
-      const outcome = await Promise.race([
-        job.settled.then(() => "settled" as const),
-        aborted,
-        timedOut,
-      ]);
-      return { job, outcome };
-    } finally {
-      clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
-    }
+    return this.#table.wait(id, signal, timeoutMs);
   }
 
   disposeAll(): void {
-    for (const job of this.#jobs.values()) {
-      if (job.status !== "running") continue;
-      job.status = "killed";
-      job.abortController.abort();
-      this.#asyncJobs.cancel(job.id);
-      this.#pool.dispose(job.sessionKey);
-    }
-    this.#jobs.clear();
-    this.#jobsChanged?.();
+    this.#table.disposeAll();
   }
 }

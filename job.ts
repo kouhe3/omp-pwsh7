@@ -108,8 +108,11 @@ export interface AdoptJobOptions {
   resolveIntent?: () => string | undefined;
   /** Cancels the command (kills its process tree); owned by the caller. */
   abortController: AbortController;
-  /** Resolves with the record once the finished run has been folded into it. */
-  settled: Promise<PwshJob>;
+  /**
+   * The in-flight run. The runtime folds it into the record and resolves
+   * `job.settled`; the tool call that started it has already returned.
+   */
+  completion: Promise<PwshRunResult>;
   /**
    * Subscribes to output after adoption; the returned function unsubscribes.
    * Runtimes with a live progress surface (the host jobs sheet) use it; one
@@ -144,6 +147,11 @@ export interface PwshJobsRuntime {
    */
   adoptJob(options: AdoptJobOptions): PwshJob | undefined;
   killJob(id: string): PwshJob | undefined;
+  /**
+   * Block until the job settles, the budget elapses, or `signal` aborts. A
+   * private-runtime waiter suppresses that job's completion aside: the waiter
+   * returns the result itself, so the model never receives it twice.
+   */
   waitJob(
     id: string,
     signal: AbortSignal | undefined,
@@ -154,8 +162,8 @@ export interface PwshJobsRuntime {
 
 /**
  * Fold a finished session run into the job record: status, exit code, output
- * fallback, error. Shared by both runtimes, so a job's outcome does not depend
- * on which one is running it.
+ * fallback, error. Only {@link JobTable.settle} calls it, so a job's outcome
+ * does not depend on which runtime is running it.
  */
 export function finishPwshJob(
   job: PwshJob,
@@ -228,6 +236,7 @@ export function appendPwshJobOutput(job: PwshJob, chunk: string): void {
  * their own manager, can therefore always rely on the record being final.
  */
 export async function runPwshJob(
+  table: JobTable,
   job: PwshJob,
   pool: PwshSessionPool,
   options: StartJobOptions,
@@ -252,14 +261,10 @@ export async function runPwshJob(
         },
       },
     );
-    finishPwshJob(job, res, signal.aborted);
+    table.settle(job, res, signal.aborted);
   } catch (err) {
-    if (job.status !== "killed") {
-      job.status = "failed";
-      job.error = err instanceof Error ? err.message : String(err);
-    }
+    table.fail(job, err);
   } finally {
-    job.endTime = Date.now();
     // Settlement retires the runner; it does not cancel. A cancel or a timeout
     // already killed the tree inside `session.run`, so a process the finished
     // command deliberately detached must survive — the same rule the one-shot
@@ -292,6 +297,207 @@ export function pruneSettledJobs(
     settled.length - MAX_RETAINED_SETTLED_JOBS,
   )) {
     jobs.delete(job.id);
+  }
+}
+
+/** How a table's owner reacts to lifecycle events; delivery stays outside. */
+export interface JobTableHooks {
+  /** The retained set or one job's status changed (footer, listings). */
+  onChanged?: () => void;
+  /** A job settled through {@link JobTable.settle}. */
+  onSettled?: (job: PwshJob) => void;
+  /** A running job is being killed; the host runtime mirrors the cancel. */
+  onKilled?: (job: PwshJob) => void;
+}
+
+/** Fields every job record starts with, before it runs. */
+export interface NewJobOptions {
+  id: string;
+  command: string;
+  cwd: string;
+  sessionKey: string;
+  instance?: string;
+  ephemeral: boolean;
+  startTime: number;
+  timeoutSec: number;
+  output?: string;
+  intent?: string;
+  resolveIntent?: () => string | undefined;
+  /** The caller's controller when an in-flight run is adopted. */
+  abortController?: AbortController;
+}
+
+/**
+ * The record lifecycle shared by both runtimes: construction, the one
+ * settlement fold, waiters, kill, and retention. Delivery and host
+ * registration stay in the runtime that owns them, wired through
+ * {@link JobTableHooks}.
+ */
+export class JobTable {
+  readonly #jobs = new Map<string, PwshJob>();
+  readonly #waiters = new WeakMap<PwshJob, number>();
+  readonly #resolvers = new WeakMap<PwshJob, (job: PwshJob) => void>();
+  readonly #hooks: JobTableHooks;
+
+  constructor(hooks: JobTableHooks = {}) {
+    this.#hooks = hooks;
+  }
+
+  add(options: NewJobOptions): PwshJob {
+    const settled = Promise.withResolvers<PwshJob>();
+    const job: PwshJob = {
+      id: options.id,
+      command: options.command,
+      sessionKey: options.sessionKey,
+      instance: options.instance,
+      ephemeral: options.ephemeral,
+      cwd: options.cwd,
+      startTime: options.startTime,
+      timeoutSec: options.timeoutSec,
+      status: "running",
+      output: options.output ?? "",
+      intent: options.intent,
+      resolveIntent: options.resolveIntent,
+      abortController: options.abortController ?? new AbortController(),
+      settled: settled.promise,
+    };
+    this.#resolvers.set(job, settled.resolve);
+    this.#jobs.set(job.id, job);
+    this.#hooks.onChanged?.();
+    return job;
+  }
+
+  /** Move a record under the host's id (registration can answer after the body starts). */
+  rekey(job: PwshJob, id: string): void {
+    if (job.id === id) return;
+    this.#jobs.delete(job.id);
+    job.id = id;
+    this.#jobs.set(id, job);
+    this.#hooks.onChanged?.();
+  }
+
+  /** Drop a record that was never queued (registration refused it). */
+  remove(job: PwshJob): void {
+    this.#jobs.delete(job.id);
+    this.#hooks.onChanged?.();
+  }
+
+  get(id: string): PwshJob | undefined {
+    return this.#jobs.get(id);
+  }
+
+  list(): PwshJob[] {
+    return Array.from(this.#jobs.values());
+  }
+
+  runningCount(): number {
+    let running = 0;
+    for (const job of this.#jobs.values()) {
+      if (job.status === "running") running += 1;
+    }
+    return running;
+  }
+
+  hasWaiter(job: PwshJob): boolean {
+    return (this.#waiters.get(job) ?? 0) > 0;
+  }
+
+  /** Fold a finished run into its record; this is the one settlement path. */
+  settle(job: PwshJob, res: PwshRunResult, aborted: boolean): void {
+    finishPwshJob(job, res, aborted);
+    this.#finish(job);
+  }
+
+  /** Record a thrown run as the job's failure (a killed job keeps its status). */
+  fail(job: PwshJob, error: unknown): void {
+    if (job.status !== "killed") {
+      job.status = "failed";
+      job.error = error instanceof Error ? error.message : String(error);
+    }
+    this.#finish(job);
+  }
+
+  #finish(job: PwshJob): void {
+    job.endTime = Date.now();
+    this.#resolvers.get(job)?.(job);
+    this.#hooks.onSettled?.(job);
+    this.prune();
+    this.#hooks.onChanged?.();
+  }
+
+  /**
+   * Block until the job settles, the budget elapses, or `signal` aborts. A
+   * waiter suppresses nothing by itself: the runtime's delivery hook reads
+   * {@link hasWaiter} at settlement.
+   */
+  async wait(
+    id: string,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<{ job: PwshJob; outcome: PwshWaitOutcome } | undefined> {
+    const job = this.#jobs.get(id);
+    if (!job) return undefined;
+    this.#waiters.set(job, (this.#waiters.get(job) ?? 0) + 1);
+    let onAbort: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (job.status !== "running") return { job, outcome: "settled" };
+      const aborted = new Promise<"aborted">((resolve) => {
+        if (signal?.aborted) {
+          resolve("aborted");
+          return;
+        }
+        if (!signal) return;
+        onAbort = () => resolve("aborted");
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      const timedOut = new Promise<"timeout">((resolve) => {
+        if (!Number.isFinite(timeoutMs)) return;
+        timer = setTimeout(() => resolve("timeout"), Math.max(0, timeoutMs));
+      });
+      const outcome = await Promise.race([
+        job.settled.then(() => "settled" as const),
+        aborted,
+        timedOut,
+      ]);
+      return { job, outcome };
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      const remaining = (this.#waiters.get(job) ?? 1) - 1;
+      if (remaining > 0) this.#waiters.set(job, remaining);
+      else this.#waiters.delete(job);
+    }
+  }
+
+  kill(id: string): PwshJob | undefined {
+    const job = this.#jobs.get(id);
+    if (!job) return undefined;
+    if (job.status === "running") {
+      job.status = "killed";
+      job.abortController.abort();
+      job.endTime = Date.now();
+      this.#hooks.onKilled?.(job);
+      this.#hooks.onChanged?.();
+    }
+    return job;
+  }
+
+  disposeAll(): void {
+    for (const job of this.#jobs.values()) {
+      if (job.status !== "running") continue;
+      job.status = "killed";
+      job.abortController.abort();
+      job.endTime = Date.now();
+      this.#hooks.onKilled?.(job);
+    }
+    this.#jobs.clear();
+    this.#hooks.onChanged?.();
+  }
+
+  /** Drop the oldest settled records, protecting a record a waiter still needs. */
+  prune(): void {
+    pruneSettledJobs(this.#jobs, (job) => this.hasWaiter(job));
   }
 }
 
@@ -432,9 +638,7 @@ export function jobsReport(
 
 export class PwshJobManager implements PwshJobsRuntime {
   readonly resultDelivery = "self" as const;
-  readonly #jobs = new Map<string, PwshJob>();
-  /** Jobs with a waiter blocked in `waitJob`; any entry suppresses that job's completion aside. */
-  readonly #waiters = new WeakMap<PwshJob, number>();
+  readonly #table: JobTable;
   readonly #pool: PwshSessionPool;
   #pi?: ExtensionAPI;
   #jobsChanged?: () => void;
@@ -442,6 +646,23 @@ export class PwshJobManager implements PwshJobsRuntime {
   constructor(pool: PwshSessionPool, pi?: ExtensionAPI) {
     this.#pool = pool;
     this.#pi = pi;
+    const table = new JobTable({
+      onChanged: () => this.#jobsChanged?.(),
+      onSettled: (job) => {
+        // A killed job stays silent, a waiter that consumed the result
+        // suppresses the aside, and the record remains inspectable until
+        // retention prunes it.
+        if (
+          job.status !== "killed" &&
+          !table.hasWaiter(job) &&
+          this.#pi?.sendMessage
+        ) {
+          this.#deliverCompletion(job);
+        }
+      },
+      onKilled: (job) => this.#pool.dispose(job.sessionKey),
+    });
+    this.#table = table;
   }
 
   setExtensionApi(pi: ExtensionAPI): void {
@@ -463,11 +684,11 @@ export class PwshJobManager implements PwshJobsRuntime {
   }
 
   getJob(id: string): PwshJob | undefined {
-    return this.#jobs.get(id);
+    return this.#table.get(id);
   }
 
   listJobs(): PwshJob[] {
-    return Array.from(this.#jobs.values());
+    return this.#table.list();
   }
 
   pidsFor(job: PwshJob): readonly number[] {
@@ -475,7 +696,7 @@ export class PwshJobManager implements PwshJobsRuntime {
   }
 
   startJob(options: StartJobOptions): PwshJob {
-    if (this.#runningCount() >= MAX_RUNNING_JOBS) {
+    if (this.#table.runningCount() >= MAX_RUNNING_JOBS) {
       throw new Error(
         `Background job limit reached (${MAX_RUNNING_JOBS}). Wait for running jobs to finish or kill one.`,
       );
@@ -484,55 +705,26 @@ export class PwshJobManager implements PwshJobsRuntime {
     const sessionKey = options.instance
       ? namedInstanceKey(options.instance)
       : `async:${id}`;
-    const abortController = new AbortController();
-    const startTime = Date.now();
-
-    const timeoutSec =
-      options.timeoutSec !== undefined
-        ? options.timeoutSec
-        : DEFAULT_TIMEOUT_SEC;
-
-    let resolveSettled!: (job: PwshJob) => void;
-    const settled = new Promise<PwshJob>((resolve) => {
-      resolveSettled = resolve;
-    });
-
-    const job: PwshJob = {
+    const job = this.#table.add({
       id,
       command: options.command,
+      cwd: options.cwd,
       sessionKey,
       instance: options.instance,
       ephemeral: options.instance === undefined,
-      cwd: options.cwd,
-      startTime,
-      timeoutSec,
-      status: "running",
-      output: "",
+      startTime: Date.now(),
+      timeoutSec: options.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
       intent: options.intent,
       resolveIntent: options.resolveIntent,
-      abortController,
-      settled,
-    };
+    });
 
-    this.#jobs.set(id, job);
-    this.#jobsChanged?.();
-
-    // Launch worker execution asynchronously in the background
-    void runPwshJob(job, this.#pool, options, abortController.signal).then(
-      () => {
-        resolveSettled(job);
-
-        // Auto-deliver completion notice via pi.sendMessage if available and not killed manually
-        if (
-          job.status !== "killed" &&
-          !this.#waiters.has(job) &&
-          this.#pi?.sendMessage
-        ) {
-          this.#deliverCompletion(job);
-        }
-        pruneSettledJobs(this.#jobs, (settled) => this.#waiters.has(settled));
-        this.#jobsChanged?.();
-      },
+    // Launch worker execution asynchronously in the background.
+    void runPwshJob(
+      this.#table,
+      job,
+      this.#pool,
+      options,
+      job.abortController.signal,
     );
 
     return job;
@@ -546,63 +738,31 @@ export class PwshJobManager implements PwshJobsRuntime {
    */
   adoptJob(options: AdoptJobOptions): PwshJob | undefined {
     // Same cap as a started job: the caller keeps its foreground wait instead.
-    if (this.#runningCount() >= MAX_RUNNING_JOBS) return undefined;
-    const id = this.generateJobId();
-    const job: PwshJob = {
-      id,
+    if (this.#table.runningCount() >= MAX_RUNNING_JOBS) return undefined;
+    const job = this.#table.add({
+      id: this.generateJobId(),
       command: options.command,
+      cwd: options.cwd,
       sessionKey: options.sessionKey,
       instance: options.instance,
       ephemeral: options.ephemeral,
-      cwd: options.cwd,
       startTime: options.startTime,
       timeoutSec: options.timeoutSec,
-      status: "running",
       output: options.output,
       intent: options.intent,
       resolveIntent: options.resolveIntent,
       abortController: options.abortController,
-      settled: options.settled,
-    };
-    this.#jobs.set(id, job);
-    this.#jobsChanged?.();
-
-    void options.settled.then(() => {
-      // Same delivery contract as a started job: a killed job stays silent, a
-      // waiter that consumed the result suppresses the aside, and the record
-      // remains inspectable until retention prunes it.
-      if (
-        job.status !== "killed" &&
-        !this.#waiters.has(job) &&
-        this.#pi?.sendMessage
-      ) {
-        this.#deliverCompletion(job);
-      }
-      pruneSettledJobs(this.#jobs, (settled) => this.#waiters.has(settled));
-      this.#jobsChanged?.();
     });
+    void options.completion.then(
+      (res) =>
+        this.#table.settle(job, res, options.abortController.signal.aborted),
+      (error: unknown) => this.#table.fail(job, error),
+    );
     return job;
-  }
-
-  #runningCount(): number {
-    let running = 0;
-    for (const job of this.#jobs.values()) {
-      if (job.status === "running") running += 1;
-    }
-    return running;
   }
 
   killJob(id: string): PwshJob | undefined {
-    const job = this.#jobs.get(id);
-    if (!job) return undefined;
-    if (job.status === "running") {
-      job.status = "killed";
-      job.abortController.abort();
-      this.#pool.dispose(job.sessionKey);
-      job.endTime = Date.now();
-      this.#jobsChanged?.();
-    }
-    return job;
+    return this.#table.kill(id);
   }
 
   /**
@@ -616,52 +776,11 @@ export class PwshJobManager implements PwshJobsRuntime {
     signal: AbortSignal | undefined,
     timeoutMs: number,
   ): Promise<{ job: PwshJob; outcome: PwshWaitOutcome } | undefined> {
-    const job = this.#jobs.get(id);
-    if (!job) return undefined;
-    this.#waiters.set(job, (this.#waiters.get(job) ?? 0) + 1);
-    let onAbort: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      if (job.status !== "running") return { job, outcome: "settled" };
-
-      const aborted = new Promise<"aborted">((resolve) => {
-        if (signal?.aborted) {
-          resolve("aborted");
-          return;
-        }
-        if (!signal) return;
-        onAbort = () => resolve("aborted");
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-      const timedOut = new Promise<"timeout">((resolve) => {
-        if (!Number.isFinite(timeoutMs)) return;
-        timer = setTimeout(() => resolve("timeout"), Math.max(0, timeoutMs));
-      });
-      const outcome = await Promise.race([
-        job.settled.then(() => "settled" as const),
-        aborted,
-        timedOut,
-      ]);
-      return { job, outcome };
-    } finally {
-      clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
-      const remaining = (this.#waiters.get(job) ?? 1) - 1;
-      if (remaining > 0) this.#waiters.set(job, remaining);
-      else this.#waiters.delete(job);
-    }
+    return this.#table.wait(id, signal, timeoutMs);
   }
 
   disposeAll(): void {
-    for (const job of this.#jobs.values()) {
-      if (job.status === "running") {
-        job.status = "killed";
-        job.abortController.abort();
-        this.#pool.dispose(job.sessionKey);
-      }
-    }
-    this.#jobs.clear();
-    this.#jobsChanged?.();
+    this.#table.disposeAll();
   }
 
   #deliverCompletion(job: PwshJob): void {

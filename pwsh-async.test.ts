@@ -15,7 +15,7 @@ import {
   jobsReport,
   type PwshJob,
 } from "./job";
-import { PwshSessionPool } from "./session";
+import { PwshSessionPool, type PwshRunResult } from "./session";
 
 // Real background jobs spawn real sessions; bun's 5s default is a machine-speed
 // budget, not an assertion.
@@ -1189,7 +1189,7 @@ test("the private manager enforces the host's running-job cap", () => {
       output: "",
       timeoutSec: 0,
       abortController: new AbortController(),
-      settled: new Promise<PwshJob>(() => {}),
+      completion: new Promise<PwshRunResult>(() => {}),
       onProgress: () => () => {},
     }),
   ).toBeUndefined();
