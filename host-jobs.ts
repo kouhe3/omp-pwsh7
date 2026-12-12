@@ -249,7 +249,7 @@ export class HostPwshJobs implements PwshJobsRuntime {
       startTime: Date.now(),
       timeoutSec: options.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
       intent: options.intent,
-      resolveIntent: options.resolveIntent,
+      callId: options.callId,
       abortController: controller,
     });
 
@@ -323,7 +323,7 @@ export class HostPwshJobs implements PwshJobsRuntime {
       timeoutSec: options.timeoutSec,
       output: options.output,
       intent: options.intent,
-      resolveIntent: options.resolveIntent,
+      callId: options.callId,
       abortController: options.abortController,
     });
 

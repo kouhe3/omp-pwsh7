@@ -8,6 +8,7 @@
  * without polling.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { lookupIntent } from "./intent";
 import { sanitizeTerminalText } from "./sanitize";
 import {
   namedInstanceKey,
@@ -75,13 +76,8 @@ export interface PwshJob {
   /** The runner process died mid-run: still `failed`, but the card says so. */
   dead?: boolean;
   intent?: string;
-  /**
-   * Late intent lookup. `i` is stripped from the tool's parameters before
-   * `execute` runs (intent tracing), so the label is only known once the
-   * `tool_execution_start` hook has recorded it for that call id — by delivery
-   * time, always.
-   */
-  readonly resolveIntent?: () => string | undefined;
+  /** The call that started this job; the intent registry answers by this id. */
+  readonly callId?: string;
   readonly abortController: AbortController;
   readonly settled: Promise<PwshJob>;
 }
@@ -109,7 +105,8 @@ export interface AdoptJobOptions {
   output: string;
   timeoutSec: number;
   intent?: string;
-  resolveIntent?: () => string | undefined;
+  /** The call that started the run; the intent registry answers by this id. */
+  callId?: string;
   /** Cancels the command (kills its process tree); owned by the caller. */
   abortController: AbortController;
   /**
@@ -328,7 +325,7 @@ export interface NewJobOptions {
   timeoutSec: number;
   output?: string;
   intent?: string;
-  resolveIntent?: () => string | undefined;
+  callId?: string;
   /** The caller's controller when an in-flight run is adopted. */
   abortController?: AbortController;
 }
@@ -363,7 +360,7 @@ export class JobTable {
       status: "running",
       output: options.output ?? "",
       intent: options.intent,
-      resolveIntent: options.resolveIntent,
+      callId: options.callId,
       abortController: options.abortController ?? new AbortController(),
       settled: settled.promise,
     };
@@ -513,7 +510,7 @@ export interface StartJobOptions {
   /** Named instance to run on; absent starts a private one-shot worker. */
   instance?: string;
   intent?: string;
-  resolveIntent?: () => string | undefined;
+  callId?: string;
   env?: Record<string, string>;
   format?: "text" | "json";
   width?: number;
@@ -541,7 +538,11 @@ function formatJobDuration(ms: number): string {
 
 /** Display label for one job: the declared intent, else its first command line. */
 export function jobLabel(job: PwshJob): string {
-  const declared = job.intent?.trim() || job.resolveIntent?.()?.trim();
+  const declared =
+    job.intent?.trim() ||
+    (job.callId === undefined
+      ? undefined
+      : lookupIntent({ toolCallId: job.callId }));
   // The intent and the command are both model-authored, and this label is drawn
   // in the `/pwsh` notice, the host jobs sheet, and the completion card — none of
   // which run the card's sanitizer, so strip control sequences here at the source.
@@ -728,7 +729,7 @@ export class PwshJobManager implements PwshJobsRuntime {
       startTime: Date.now(),
       timeoutSec: options.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
       intent: options.intent,
-      resolveIntent: options.resolveIntent,
+      callId: options.callId,
     });
 
     // Launch worker execution asynchronously in the background.
@@ -763,7 +764,7 @@ export class PwshJobManager implements PwshJobsRuntime {
       timeoutSec: options.timeoutSec,
       output: options.output,
       intent: options.intent,
-      resolveIntent: options.resolveIntent,
+      callId: options.callId,
       abortController: options.abortController,
     });
     void options.completion.then(

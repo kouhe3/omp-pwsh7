@@ -18,14 +18,13 @@ import {
   TOOL_LABEL,
   callTitle,
   commandBlock,
-  oneLineIntent,
-  rememberIntent,
   renderCard,
   renderPendingRow,
   type PwshRenderOptions,
   type PwshRenderResult,
   type Theme,
 } from "./card";
+import { recordIntent } from "./intent";
 import {
   PwshSessionPool,
   namedInstanceKey,
@@ -199,9 +198,10 @@ export interface PwshAutoBackground {
   runtime?: PwshJobsRuntime;
   /**
    * Label for the adopted job. `i` is stripped from the parameters before
-   * `execute` runs (intent tracing), so the tool resolves it by call id.
+   * `execute` runs (intent tracing), so the job keeps the call id and the
+   * intent registry supplies the label.
    */
-  resolveIntent?: () => string | undefined;
+  callId?: string;
 }
 
 /** Core execute body - split out for smoke tests. */
@@ -452,7 +452,7 @@ export async function runPwsh(
           output: backgroundOutput,
           timeoutSec,
           intent: params.i,
-          resolveIntent: autoBg.resolveIntent,
+          callId: autoBg.callId,
           abortController: runController,
           completion: runPromise,
           onProgress: (sink) => {
@@ -766,33 +766,6 @@ function stateOfJob(job: PwshJob): PwshState {
 // through `card.ts` (host instance of pi-tui, see the import at the top).
 // ---------------------------------------------------------------------------
 
-/**
- * Intent per tool-call id, for labels read long after `execute` returned.
- *
- * The args-keyed memo (`card.ts`) cannot serve those: the host may hand
- * `execute` a *copy* of the args (`transformToolCallArguments` clamps
- * `timeout`, `deobfuscateToolArguments` rebuilds the object), while the id is
- * the same value in both places — `tool_execution_start.toolCallId` and
- * `execute`'s first argument.
- */
-const intentsByCallId = new Map<string, string>();
-
-/** Call ids whose intent stays addressable; a label is read within a job's life. */
-const MAX_REMEMBERED_CALLS = 64;
-
-/** Record one call's intent under its id, evicting the oldest ids past the cap. */
-function rememberCallIntent(toolCallId: string, intent: string): void {
-  if (toolCallId.length === 0 || intent.length === 0) return;
-  // Re-insert so the eviction order stays "least recently recorded".
-  intentsByCallId.delete(toolCallId);
-  intentsByCallId.set(toolCallId, intent);
-  while (intentsByCallId.size > MAX_REMEMBERED_CALLS) {
-    const oldest = intentsByCallId.keys().next();
-    if (oldest.done) return;
-    intentsByCallId.delete(oldest.value);
-  }
-}
-
 export function definePwshTool(pi: ExtensionAPI) {
   // Bind the extension-scoped pool and runtime source, then wire the human
   // surface (footer + /pwsh). The start listener records each call's intent so
@@ -804,8 +777,11 @@ export function definePwshTool(pi: ExtensionAPI) {
     getRuntime: (ctx) => getJobsRuntime(ctx),
     setChangedListener: setJobsChangedListener,
     onCallStart: (event) => {
-      rememberIntent(event.args, event.intent);
-      rememberCallIntent(event.toolCallId, oneLineIntent(event.intent));
+      recordIntent({
+        toolCallId: event.toolCallId,
+        args: event.args,
+        intent: event.intent,
+      });
     },
   }).install();
   const z = pi.zod;
@@ -1137,11 +1113,10 @@ export function definePwshTool(pi: ExtensionAPI) {
           instance,
           intent: params.i,
           // `i` is stripped from the parameters before `execute` runs (intent
-          // tracing), so the label is recovered from what the
-          // `tool_execution_start` hook recorded for this call id — by delivery
-          // time, always there. Read by id rather than by the args object: the
-          // host may hand `execute` a copy of the args (see `intentsByCallId`).
-          resolveIntent: () => intentsByCallId.get(toolCallId),
+          // tracing), so the job keeps the call id and the registry supplies the
+          // label by then. The id is stable even when `execute` gets an args
+          // copy (`transformToolCallArguments`, `deobfuscateToolArguments`).
+          callId: toolCallId,
           env: params.env,
           format: params.format,
           width: params.width,
@@ -1174,9 +1149,9 @@ export function definePwshTool(pi: ExtensionAPI) {
       const out = await runPwsh(params, pool, onUpdate, signal, {
         ...readAutoBackgroundSettings(settingsScope),
         runtime: jm,
-        // `i` is stripped from the parameters before `execute` runs (intent
-        // tracing), so the adopted job's label is resolved by call id.
-        resolveIntent: () => intentsByCallId.get(toolCallId),
+        // Same reason as `startJob`: the adopted job's label comes from the
+        // intent registry by call id.
+        callId: toolCallId,
       });
       return toolText(out.text, out.details, out.isError);
     },

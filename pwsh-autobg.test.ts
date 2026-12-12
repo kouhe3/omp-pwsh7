@@ -6,7 +6,8 @@ import {
   raceForegroundWait,
   resolveAutoBackgroundWaitMs,
 } from "./auto-background";
-import { PwshJobManager, type PwshJobsRuntime } from "./job";
+import { PwshJobManager, jobLabel, type PwshJobsRuntime } from "./job";
+import { recordIntent } from "./intent";
 import { runPwsh, type PwshAutoBackground } from "./pwsh-tool";
 import {
   namedInstanceKey,
@@ -184,6 +185,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
     initialChunks: ["pre\n"],
   });
   const delivered: Array<{ customType?: string }> = [];
+  recordIntent({ toolCallId: "call_steer", intent: "Run long build" });
   const jobs = new PwshJobManager(
     {} as PwshSessionPool,
     {
@@ -196,7 +198,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
     enabled: true,
     thresholdMs: 10,
     runtime: jobs,
-    resolveIntent: () => "Run long build",
+    callId: "call_steer",
   };
 
   const result = await runPwsh(
@@ -216,8 +218,9 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
   expect(result.details.state).toBe("running");
   const job = jobs.getJob(result.details.jobId ?? "");
   expect(job?.status).toBe("running");
-  // `i` was stripped from the parameters, so the label comes from the resolver.
-  expect(job?.resolveIntent?.()).toBe("Run long build");
+  // `i` was stripped from the parameters, so the label comes from the registry.
+  expect(job?.callId).toBe("call_steer");
+  expect(jobLabel(job!)).toBe("Run long build");
   // Output produced before adoption seeds the record; later output appends.
   expect(job?.output).toBe("pre\n");
   emit("post\n");

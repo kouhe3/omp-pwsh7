@@ -24,6 +24,7 @@ import {
   wrap,
 } from "@oh-my-pi/pi-tui/text/width";
 import type { PwshDetails, PwshState } from "./pwsh-tool";
+import { lookupIntent, oneLineIntent } from "./intent";
 import { sanitizeTerminalText } from "./sanitize";
 import { highlightPowerShell } from "./syntax";
 
@@ -151,20 +152,6 @@ function titleRow(theme: Theme, label: string, cwd?: string): string {
 }
 
 /**
- * One-line, control-free form of a model-authored intent.
- *
- * Whitespace runs collapse to one space: a newline inside a rendered row splits
- * the card in the terminal. Control sequences are stripped because `i` and
- * `jobId` are model-authored, so a raw ESC here reaches the terminal unfiltered
- * (see `sanitizeTerminalText`).
- */
-export function oneLineIntent(intent: unknown): string {
-  return typeof intent === "string"
-    ? sanitizeTerminalText(intent).replace(/\s+/g, " ").trim()
-    : "";
-}
-
-/**
  * Title text a call declares itself: the model's intent, else the job-control
  * action, else the tool label.
  *
@@ -191,42 +178,13 @@ function callLabel(args: {
   return TOOL_LABEL;
 }
 
-/**
- * Intent seen for one call, keyed by its args object.
- *
- * The host hands `renderResult` the live args object, so a card built there can
- * still read an intent the streamed arguments carried (intent tracing strips `i`
- * from the parameters `execute` sees, not from the object the renderers get).
- * `renderCall` is handed a clone, which this map misses on purpose — the clone
- * keeps `i` itself, and `tool_execution_start` covers the case where it does
- * not (see `intentsByCallId` in `pwsh-tool.ts`).
- */
-const intentsByArgs = new WeakMap<object, string>();
-
-/** Record the intent declared for one call's args object (see `intentsByArgs`). */
-export function rememberIntent(args: unknown, intent: unknown): void {
-  const clean = oneLineIntent(intent);
-  if (clean.length === 0 || typeof args !== "object" || args === null) return;
-  intentsByArgs.set(args, clean);
-}
-
-/** Intent already recorded for one call's args object, if any. */
-function recordedIntent(args: unknown): string | undefined {
-  return typeof args === "object" && args !== null
-    ? intentsByArgs.get(args)
-    : undefined;
-}
-
 /** Title for one card: the args' own intent, else the recorded one, else the tool label. */
 export function callTitle(
   args: { i?: unknown; jobId?: unknown; action?: unknown } | undefined,
 ): string {
   const fromArgs = callLabel(args ?? {});
-  if (fromArgs !== TOOL_LABEL) {
-    rememberIntent(args, fromArgs);
-    return fromArgs;
-  }
-  return recordedIntent(args) ?? TOOL_LABEL;
+  if (fromArgs !== TOOL_LABEL) return fromArgs;
+  return lookupIntent({ args }) ?? TOOL_LABEL;
 }
 
 /**

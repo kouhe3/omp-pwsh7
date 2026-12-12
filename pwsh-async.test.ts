@@ -1128,7 +1128,6 @@ test("job labels strip terminal control sequences before they reach the UI", () 
     id: "pwsh_x",
     command: "Get-ChildItem \x1b]52;c;payload\x07",
     intent: undefined,
-    resolveIntent: undefined,
   } as unknown as PwshJob;
 
   const label = jobLabel(job);
