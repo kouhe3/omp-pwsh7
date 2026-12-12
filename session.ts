@@ -5,6 +5,11 @@
  * dropped when its command settles. State (variables, modules, cwd) survives
  * across requests on the same process.
  */
+import {
+  bunRunnerTransport,
+  type RunnerProcess,
+  type RunnerTransport,
+} from "./transport";
 
 export interface PwshRequest {
   id: number;
@@ -103,7 +108,6 @@ function resolvePwshExecutable(envPath?: string): string {
   return envPath?.trim() || "pwsh";
 }
 
-const KILL_GRACE_MS = 1500;
 /** Reason handed to requests still in flight when the session is disposed. */
 const DISPOSE_REASON = "session killed - the in-flight command was aborted";
 /** Give up waiting for an in-flight command on the same session after this. */
@@ -115,9 +119,8 @@ type TimerHandle = ReturnType<typeof setTimeout>;
 
 export class PwshSession {
   readonly key: string;
-  #proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
+  #proc: RunnerProcess | null = null;
   #dead = false;
-  #buffer = "";
   #pending = new Map<
     number,
     {
@@ -126,11 +129,8 @@ export class PwshSession {
       onChunk?: (text: string) => void;
     }
   >();
-  /** Per-request "process exited" subscribers (Bun has no event emitter on Subprocess). */
+  /** Per-request "process exited" subscribers (the transport has no emitter). */
   #exitHandlers = new Set<() => void>();
-  /** Persistent decoders: UTF-8 multibyte chars can straddle stream chunks. */
-  #stdoutDecoder = new TextDecoder();
-  #stderrDecoder = new TextDecoder();
   /**
    * Sequence start is randomized so an in-session script cannot enumerate
    * upcoming request ids and forge protocol responses (a crafted stdout line
@@ -143,22 +143,10 @@ export class PwshSession {
   /** Set by dispose(); reported to requests it settles, cleared on restart. */
   #disposeReason: string | undefined;
   #stderrTail = "";
-  /**
-   * The `taskkill /T` a cancel (timeout/abort) issued for the live process.
-   * A dispose arriving while it runs must wait for it instead of killing the
-   * runner itself: killing the root first makes the tree walk find nothing,
-   * which would orphan exactly the children the cancel meant to take.
-   */
-  #treeKill: {
-    proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-    done: Promise<void>;
-  } | undefined;
 
   constructor(
     key: string,
-    private readonly pwshPath: string,
-    private readonly runnerPath: string,
-    private readonly cwd?: string,
+    private readonly transport: RunnerTransport,
   ) {
     this.key = key;
   }
@@ -173,28 +161,12 @@ export class PwshSession {
 
   /** Start the pwsh subprocess if not already running. */
   start(): void {
-    // #dead means the old proc was killed (timeout/abort) and is still
-    // dying via taskkill - respawn instead of treating it as alive.
-    if (this.#proc && !this.#dead && !this.#proc.killed) return;
-    let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
+    // #dead means the old proc was killed (timeout/abort) and is still dying —
+    // respawn instead of treating it as alive.
+    if (this.#proc && !this.#dead && this.#proc.live) return;
+    let proc: RunnerProcess;
     try {
-      proc = Bun.spawn(
-        [
-          this.pwshPath,
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-File",
-          this.runnerPath,
-        ],
-        {
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-          windowsHide: true,
-          cwd: this.cwd,
-        },
-      );
+      proc = this.transport.start();
     } catch (err) {
       // Spawn failure (e.g. pwsh missing) surfaces as a sync throw.
       this.#dead = true;
@@ -205,54 +177,17 @@ export class PwshSession {
     this.#proc = proc;
     this.#dead = false;
     this.#disposeReason = undefined;
-    // A respawned process has no kill in flight.
-    this.#treeKill = undefined;
-    // Bun's onStdout/onStderr spawn options never fire (Bun 1.3.14,
-    // Windows) - read the piped streams manually instead.
-    if (proc.stdout)
-      void this.#pipeStream(proc.stdout, (chunk) =>
-        this.#onStdout(this.#stdoutDecoder.decode(chunk, { stream: true })),
-      );
-    if (proc.stderr) {
-      void this.#pipeStream(proc.stderr, (chunk) => {
-        this.#stderrTail = (
-          this.#stderrTail + this.#stderrDecoder.decode(chunk, { stream: true })
-        ).slice(-STDERR_TAIL_CHARS);
-      });
-    }
-    const handleExit = (err?: unknown) => {
+    proc.onLine((line) => this.#onLine(line));
+    proc.onStderr((text) => {
+      this.#stderrTail = (this.#stderrTail + text).slice(-STDERR_TAIL_CHARS);
+    });
+    void proc.exited.then(() => {
       if (this.#proc !== proc) return; // superseded by a respawned proc
       this.#emitExit();
       this.#dead = true;
-      if (err !== undefined) {
-        this.#lastError = err instanceof Error ? err.message : String(err);
-      }
-      const exitErr =
-        err instanceof Error
-          ? err
-          : new Error(this.#lastError ?? "pwsh process exited");
-      this.#rejectAll(exitErr);
-    };
-    proc.exited.then(() => handleExit(), handleExit);
-  }
-
-  /** Pull chunks from a piped Subprocess stream until it closes. */
-  async #pipeStream(
-    stream: ReadableStream<Uint8Array>,
-    onChunk: (chunk: Uint8Array) => void,
-  ): Promise<void> {
-    const reader = stream.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        onChunk(value);
-      }
-    } catch {
-      // Stream aborted by kill - session death is handled via `exited`.
-    } finally {
-      reader.releaseLock();
-    }
+      this.#rejectAll(new Error(this.#lastError ?? "pwsh process exited"));
+      this.#proc = null;
+    });
   }
 
   #addExitHandler(handler: () => void): () => void {
@@ -325,7 +260,7 @@ export class PwshSession {
       this.#pending.set(id, { resolve, reject, onChunk: options.onChunk });
     });
 
-    proc.stdin.write(line + "\n");
+    proc.write(line);
 
     let timeoutTimer: TimerHandle | undefined;
     let settled = false;
@@ -334,35 +269,12 @@ export class PwshSession {
       const live = this.#proc;
       if (!live) return;
       this.#dead = true;
-      // Kill the whole process tree: pwsh may have spawned children.
-      const killer = Bun.spawn(
-        ["taskkill", "/PID", String(live.pid), "/T", "/F"],
-        {
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-          windowsHide: true,
-        },
-      );
-      const done = killer.exited.then(() => undefined);
-      // Recorded before the walk can finish: a dispose that lands in this window
-      // (the one-shot settle path runs the moment the run resolves) waits for
-      // this kill instead of preempting it.
-      this.#treeKill = { proc: live, done };
-      done.finally(() => {
+      // Kill the whole process tree: pwsh may have spawned children. The
+      // transport caches the kill, so a dispose arriving while it runs awaits
+      // it instead of preempting the walk.
+      void live.kill(true).finally(() => {
         if (this.#proc === live) this.#proc = null;
       });
-      // Fallback: direct kill if taskkill fails to deliver within grace.
-      setTimeout(() => {
-        if (this.#proc === live) {
-          try {
-            live.kill();
-          } catch {
-            /* already gone */
-          }
-          this.#proc = null;
-        }
-      }, KILL_GRACE_MS).unref();
       if (kind === "aborted")
         options.signal?.removeEventListener("abort", onAbort);
     };
@@ -422,39 +334,31 @@ export class PwshSession {
   }
 
   #latestOutput = "";
-  #onStdout(chunk: string): void {
-    this.#buffer += chunk;
-    for (;;) {
-      const nl = this.#buffer.indexOf("\n");
-      if (nl < 0) break;
-      const line = this.#buffer.slice(0, nl).trim();
-      this.#buffer = this.#buffer.slice(nl + 1);
-      if (!line) continue;
-      let frame: PwshResponse | PwshChunk;
-      try {
-        frame = JSON.parse(Buffer.from(line, "base64").toString("utf8")) as
-          | PwshResponse
-          | PwshChunk;
-      } catch {
-        continue; // garbage line (e.g. startup noise) - ignore
-      }
-      const pending = this.#pending.get(frame.id);
-      if (frame.type === "chunk") {
-        this.#latestOutput += frame.text;
-        if (pending?.onChunk) {
-          try {
-            pending.onChunk(frame.text);
-          } catch {
-            // A UI update failure must not corrupt the protocol reader.
-          }
+  #onLine(line: string): void {
+    let frame: PwshResponse | PwshChunk;
+    try {
+      frame = JSON.parse(Buffer.from(line, "base64").toString("utf8")) as
+        | PwshResponse
+        | PwshChunk;
+    } catch {
+      return; // garbage line (e.g. startup noise) - ignore
+    }
+    const pending = this.#pending.get(frame.id);
+    if (frame.type === "chunk") {
+      this.#latestOutput += frame.text;
+      if (pending?.onChunk) {
+        try {
+          pending.onChunk(frame.text);
+        } catch {
+          // A UI update failure must not corrupt the protocol reader.
         }
-        continue;
       }
-      this.#latestOutput = frame.output ?? frame.error ?? this.#latestOutput;
-      if (pending) {
-        this.#pending.delete(frame.id);
-        pending.resolve(frame);
-      }
+      return;
+    }
+    this.#latestOutput = frame.output ?? frame.error ?? this.#latestOutput;
+    if (pending) {
+      this.#pending.delete(frame.id);
+      pending.resolve(frame);
     }
   }
 
@@ -466,7 +370,7 @@ export class PwshSession {
   /** The live pwsh process id, when this session has one running. */
   get pid(): number | undefined {
     const live = this.#proc;
-    return live && !live.killed ? live.pid : undefined;
+    return live?.live ? live.pid : undefined;
   }
 
   /**
@@ -490,41 +394,10 @@ export class PwshSession {
     this.#emitExit();
     this.#rejectAll(new Error(DISPOSE_REASON));
     this.#proc = null;
-    if (live && live.pid != null && !live.killed) {
-      const pendingTreeKill =
-        this.#treeKill?.proc === live ? this.#treeKill.done : undefined;
-      if (pendingTreeKill) {
-        // A cancel already issued the `/T` for this process. A second kill from
-        // here — even another `/T` — can terminate the root before that walk
-        // starts, and the walk then finds nothing; waiting is what keeps a
-        // timed-out command's children dead.
-        await pendingTreeKill.catch(() => {});
-      } else if (options.tree === false) {
-        // No `/T`: the runner dies alone, its children are orphaned alive.
-        try {
-          live.kill();
-        } catch {
-          /* already gone */
-        }
-        // Settled, not fire-and-forget: a caller that awaited this dispose can
-        // rely on the runner being gone.
-        await live.exited.catch(() => {});
-      } else {
-        const killer = Bun.spawn(
-          ["taskkill", "/PID", String(live.pid), "/T", "/F"],
-          {
-            stdin: "ignore",
-            stdout: "ignore",
-            stderr: "ignore",
-            windowsHide: true,
-          },
-        );
-        const { promise: settled, resolve: settle } =
-          Promise.withResolvers<void>();
-        killer.exited.finally(settle);
-        setTimeout(settle, KILL_GRACE_MS).unref();
-        await settled;
-      }
+    if (live && live.pid != null && live.live) {
+      // A tree kill already in flight is awaited, not preempted: a second kill
+      // can terminate the root before the walk starts, orphaning its children.
+      await live.kill(options.tree !== false).catch(() => {});
     }
     this.#dead = true;
   }
@@ -641,7 +514,10 @@ export class PwshSessionPool implements SessionHost {
   getOrCreate(key: string, cwd?: string): PwshSession {
     let session = this.#sessions.get(key);
     if (!session || session.dead) {
-      session = new PwshSession(key, this.#pwshPath, this.#runnerPath, cwd);
+      session = new PwshSession(
+        key,
+        bunRunnerTransport(this.#pwshPath, this.#runnerPath, cwd),
+      );
       this.#sessions.set(key, session);
     }
     return session;
@@ -773,7 +649,10 @@ export class PwshSessionPool implements SessionHost {
       raced.start();
       return raced;
     }
-    const session = new PwshSession(key, this.#pwshPath, this.#runnerPath, cwd);
+    const session = new PwshSession(
+      key,
+      bunRunnerTransport(this.#pwshPath, this.#runnerPath, cwd),
+    );
     this.#sessions.set(key, session);
     session.start();
     return session;
