@@ -1,7 +1,9 @@
 /**
- * Persistent pwsh session: spawns `pwsh -File runner.ps1` and speaks the
- * line-based base64-JSON protocol. One process per session key; state
- * (variables, modules, cwd) survives across requests.
+ * pwsh session runtime: spawns `pwsh -File runner.ps1` and speaks the
+ * line-based base64-JSON protocol. One process per pool key: a named instance
+ * keeps its key for the whole session, while a one-shot call gets a private key
+ * dropped when its command settles. State (variables, modules, cwd) survives
+ * across requests on the same process.
  */
 
 export interface PwshRequest {
@@ -62,7 +64,7 @@ const KILL_GRACE_MS = 1500;
 /** Reason handed to requests still in flight when the session is disposed. */
 const DISPOSE_REASON = "session killed - the in-flight command was aborted";
 /** Give up waiting for an in-flight command on the same session after this. */
-const BUSY_WAIT_TIMEOUT_MS = 30_000;
+const BUSY_WAIT_TIMEOUT_MS = 2_000;
 /** Keep the last N chars of runner stderr for diagnostics. */
 const STDERR_TAIL_CHARS = 500;
 /** Handle returned by setTimeout; held per-request so it can be cleared on settle. */
@@ -301,7 +303,7 @@ export class PwshSession {
       );
       const done = killer.exited.then(() => undefined);
       // Recorded before the walk can finish: a dispose that lands in this window
-      // (the stateless settle path runs the moment the run resolves) waits for
+      // (the one-shot settle path runs the moment the run resolves) waits for
       // this kill instead of preempting it.
       this.#treeKill = { proc: live, done };
       done.finally(() => {
@@ -485,9 +487,35 @@ export class PwshSession {
   }
 }
 
-/** Pool of persistent sessions keyed by sessionKey. */
+/** Named instances alive at once; the next name past this is rejected. */
+export const MAX_NAMED_INSTANCES = 8;
+
+/** Pool key for a named instance; one-shot keys use `auto:` and jobs `async:`. */
+export function namedInstanceKey(name: string): string {
+  return `instance:${name}`;
+}
+
+/** Public state of one named instance, for listings and `info`. */
+export interface PwshInstanceSnapshot {
+  name: string;
+  key: string;
+  cwd: string;
+  pid?: number;
+  /** A command (foreground call or background job) currently holds the process. */
+  state: "idle" | "running";
+  /** The runner is dead; the next call rebuilds it empty under the same name. */
+  dead: boolean;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+/** Pool of sessions keyed by pool key, plus the named-instance registry. */
 export class PwshSessionPool {
   #sessions = new Map<string, PwshSession>();
+  #named = new Map<
+    string,
+    { key: string; cwd: string; createdAt: number; lastUsedAt: number }
+  >();
   #pwshPath: string;
   #runnerPath: string;
 
@@ -503,6 +531,106 @@ export class PwshSessionPool {
       this.#sessions.set(key, session);
     }
     return session;
+  }
+
+  /**
+   * Get or create the named instance `name` rooted at `cwd`.
+   *
+   * The name is the identity: the first call fixes `cwd`, and a later call from
+   * another directory is an error (a restart can move it). A dead process under
+   * the name is rebuilt empty; the name survives, its state does not.
+   */
+  named(
+    name: string,
+    cwd: string,
+  ): { session: PwshSession; created: boolean; key: string } {
+    const key = namedInstanceKey(name);
+    let entry = this.#named.get(name);
+    if (!entry) {
+      if (this.#named.size >= MAX_NAMED_INSTANCES) {
+        const live = this.listInstances()
+          .map((instance) => instance.name)
+          .join(", ");
+        throw new Error(
+          `Named instance limit reached (${MAX_NAMED_INSTANCES}); live instances: ${live}. Kill one with { action: "kill", instance: "<name>" }.`,
+        );
+      }
+      entry = { key, cwd, createdAt: Date.now(), lastUsedAt: Date.now() };
+      this.#named.set(name, entry);
+      return { session: this.getOrCreate(key, cwd), created: true, key };
+    }
+    if (entry.cwd !== cwd) {
+      throw new Error(
+        `Instance '${name}' was created in ${entry.cwd}; it cannot run in ${cwd}. Restart it there (restart: true with that cwd) or use another instance name.`,
+      );
+    }
+    entry.lastUsedAt = Date.now();
+    return { session: this.getOrCreate(key, cwd), created: false, key };
+  }
+
+  /** Snapshot of one named instance, or undefined when the name is unknown. */
+  instance(name: string): PwshInstanceSnapshot | undefined {
+    const entry = this.#named.get(name);
+    return entry ? this.#snapshot(name, entry) : undefined;
+  }
+
+  /** Every named instance, oldest first. */
+  listInstances(): PwshInstanceSnapshot[] {
+    return Array.from(this.#named.entries())
+      .map(([name, entry]) => this.#snapshot(name, entry))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /**
+   * Kill a named instance's process tree and forget the name. Callers that
+   * want to refuse a running instance check its snapshot first; the pool only
+   * performs the kill.
+   */
+  killInstance(name: string): PwshInstanceSnapshot | undefined {
+    const entry = this.#named.get(name);
+    if (!entry) return undefined;
+    const snapshot = this.#snapshot(name, entry);
+    this.#named.delete(name);
+    this.dispose(entry.key);
+    return snapshot;
+  }
+
+  /**
+   * Restart a named instance, optionally moving it to `cwd` (the escape hatch
+   * for a cwd mismatch). An unknown name is created on first use.
+   */
+  async restartInstance(
+    name: string,
+    cwd: string,
+  ): Promise<{ session: PwshSession; previousPid?: number; created: boolean }> {
+    const key = namedInstanceKey(name);
+    const entry = this.#named.get(name);
+    if (!entry) {
+      const created = this.named(name, cwd);
+      return { session: created.session, created: true };
+    }
+    const previousPid = this.#sessions.get(key)?.pid;
+    entry.cwd = cwd;
+    entry.lastUsedAt = Date.now();
+    const session = await this.restart(key, cwd);
+    return { session, previousPid, created: false };
+  }
+
+  #snapshot(
+    name: string,
+    entry: { key: string; cwd: string; createdAt: number; lastUsedAt: number },
+  ): PwshInstanceSnapshot {
+    const session = this.#sessions.get(entry.key);
+    return {
+      name,
+      key: entry.key,
+      cwd: entry.cwd,
+      pid: session?.pid,
+      state: session?.busy ? "running" : "idle",
+      dead: session ? session.dead : true,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt,
+    };
   }
 
   /**
@@ -549,5 +677,6 @@ export class PwshSessionPool {
   disposeAll(): void {
     for (const s of this.#sessions.values()) void s.dispose();
     this.#sessions.clear();
+    this.#named.clear();
   }
 }

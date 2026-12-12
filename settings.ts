@@ -4,11 +4,10 @@
  * `~/.omp/agent/config.yml` / `<cwd>/.omp/config.yml`, the settings panel, and
  * `cfg://pwsh.autoBackground.enabled`.
  *
- * The switch selects the tool's execution mode. On: like the built-in bash
- * tool, every call gets its own fresh session and long-running commands move to
- * a background job — the mode in which auto-backgrounding is sound, because
- * nothing a later call needs is held by the running command. Off: the original
- * persistent session that keeps variables, modules, and location across calls.
+ * The switch is the auto-background policy only: on, a foreground call that
+ * outstays the threshold moves to a background job and the call becomes
+ * steerable; off, foreground calls run to completion. Instance lifetime is not
+ * governed here — a call chooses it with the `instance` parameter.
  *
  * Extensions may read and override registered settings (`docs/extensions.md`);
  * `register` is the same call the host's own domain settings modules use, so the
@@ -51,9 +50,9 @@ function resolveHandles(): AutoBackgroundSettingHandles {
           default: DEFAULT_AUTO_BACKGROUND_ENABLED,
           ui: {
             tab: "shell",
-            label: "pwsh Bash-Style Mode",
+            label: "pwsh Auto-background",
             description:
-              "Run every pwsh call in its own fresh session, like the bash tool (no state between calls), and move long-running commands to a background job that delivers its result later. Off: one persistent session keeps variables, modules, and location across calls",
+              "Move a foreground pwsh command still running after the threshold to a background job that delivers its result later, and make the call steerable. Does not affect instance lifetime: a call is one-shot unless it names an instance",
           },
         }),
       thresholdMs:

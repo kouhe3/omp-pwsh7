@@ -509,7 +509,12 @@ export function renderCard(
   const bodyLines = renderBody(details, expanded, theme, width);
   if (expanded && details.dead) {
     bodyLines.push(
-      theme.fg("dim", "session reset; will be rebuilt on next call"),
+      theme.fg(
+        "dim",
+        details.instance
+          ? "instance process dead; rebuilds empty on next use"
+          : "one-shot session ended",
+      ),
     );
   }
   // The status rule separates the header (title + command) from the output, and

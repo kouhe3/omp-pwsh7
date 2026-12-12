@@ -8,7 +8,13 @@ import {
 } from "./auto-background";
 import { PwshJobManager, type PwshJobsRuntime } from "./job";
 import { runPwsh, type PwshAutoBackground } from "./pwsh-tool";
-import type { PwshRunOptions, PwshRunResult, PwshSessionPool } from "./session";
+import {
+  namedInstanceKey,
+  type PwshInstanceSnapshot,
+  type PwshRunOptions,
+  type PwshRunResult,
+  type PwshSessionPool,
+} from "./session";
 
 /** A command that never finishes on its own — only an abort or the test ends it. */
 const pending = <T>() => new Promise<T>(() => {});
@@ -37,6 +43,7 @@ function fakeApi(options: FakeApiOptions = {}) {
   const seen: { signal?: AbortSignal } = {};
   const keys: string[] = [];
   const disposed: string[] = [];
+  const instances = new Map<string, PwshInstanceSnapshot>();
   let sink: ((text: string) => void) | undefined;
   const session = {
     pid: 4242,
@@ -70,6 +77,37 @@ function fakeApi(options: FakeApiOptions = {}) {
         disposed.push(key);
       },
       pidFor: () => [4242],
+      named: (name: string, cwd: string) => {
+        const key = namedInstanceKey(name);
+        keys.push(key);
+        let snapshot = instances.get(name);
+        const created = snapshot === undefined;
+        if (!snapshot) {
+          snapshot = {
+            name,
+            key,
+            cwd,
+            pid: 4242,
+            state: "idle",
+            dead: false,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          };
+          instances.set(name, snapshot);
+        }
+        return { session, created, key };
+      },
+      instance: (name: string) => instances.get(name),
+      listInstances: () => [...instances.values()],
+      killInstance: (name: string) => {
+        const snapshot = instances.get(name);
+        instances.delete(name);
+        return snapshot;
+      },
+      restartInstance: async (name: string) => {
+        keys.push(namedInstanceKey(name));
+        return { session, previousPid: 1111, created: false };
+      },
     },
   };
 }
@@ -189,7 +227,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
   settled.resolve({ response: { id: 1, output: "pre\npost\n", exitCode: 0 } });
   await job?.settled;
   expect(job?.status).toBe("completed");
-  // The command's process is retired once it finishes — the stateless mode's
+  // The command's process is retired once it finishes — the one-shot
   // counterpart to the process bash drops when its command ends.
   expect(disposed).toEqual([keys[0]]);
   // A settled adopted job delivers its own aside, like a started job.
@@ -335,7 +373,7 @@ test("auto-backgrounding off keeps the plain foreground contract", async () => {
   expect(jobs.listJobs()).toHaveLength(0);
 });
 
-test("each call in auto-background mode gets its own session, dropped at the end", async () => {
+test("each one-shot call gets its own session, dropped at the end", async () => {
   const first = fakeApi({ result: Promise.resolve(OK) });
   const second = fakeApi({ result: Promise.resolve(OK) });
   const jobs = new PwshJobManager({} as PwshSessionPool);
@@ -372,7 +410,7 @@ test("each call in auto-background mode gets its own session, dropped at the end
   expect(jobs.listJobs()).toHaveLength(0);
 });
 
-test("auto-background mode isolates calls even without a job runtime", async () => {
+test("one-shot calls isolate without a job runtime", async () => {
   const { api, keys, disposed } = fakeApi({ result: Promise.resolve(OK) });
 
   const result = await runPwsh(
@@ -389,22 +427,24 @@ test("auto-background mode isolates calls even without a job runtime", async () 
   expect(disposed).toEqual([keys[0]]);
 });
 
-test("the session name is ignored in auto-background mode", async () => {
-  const { api, keys } = fakeApi({ result: Promise.resolve(OK) });
+test("an instance name is honored while auto-backgrounding is on", async () => {
+  const { api, keys, disposed } = fakeApi({ result: Promise.resolve(OK) });
 
-  await runPwsh(
-    // A name that could not form a pool key: unused in this mode, so harmless.
-    { command: "Write-Output 'done'", session: "we\nird" },
+  const result = await runPwsh(
+    { command: "Write-Output 'done'", instance: "build" },
     api,
     undefined,
     undefined,
     { enabled: true, thresholdMs: DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS },
   );
 
-  expect(keys[0]).toMatch(/^auto:\d+$/);
+  expect(result.text).toContain("Instance: build (pid 4242)");
+  expect(keys[0]).toBe("instance:build");
+  // A named instance survives the call; only its one-shot counterpart is dropped.
+  expect(disposed).toEqual([]);
 });
 
-test("a restart in auto-background mode says there is nothing to rebuild", async () => {
+test("a restart without an instance is rejected", async () => {
   const { api, keys } = fakeApi();
   const jobs = new PwshJobManager({} as PwshSessionPool);
 
@@ -414,23 +454,23 @@ test("a restart in auto-background mode says there is nothing to rebuild", async
     runtime: jobs,
   });
 
-  expect(only.text).toContain("Nothing to restart");
-  expect(only.isError).toBeUndefined();
-  // Nothing was spawned for a restart that has no session to rebuild.
+  expect(only.text).toContain("restart needs a named instance");
+  expect(only.isError).toBe(true);
+  // Nothing was spawned for a restart that has no instance to rebuild.
   expect(keys).toHaveLength(0);
 });
 
-test("a restart alongside a command reports the fresh session", async () => {
+test("a restart alongside a command reports the rebuilt instance", async () => {
   const { api } = fakeApi({ result: Promise.resolve(OK) });
 
   const result = await runPwsh(
-    { command: "Write-Output 'done'", restart: true },
+    { command: "Write-Output 'done'", instance: "build", restart: true },
     api,
     undefined,
     undefined,
     { enabled: true, thresholdMs: DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS },
   );
 
-  expect(result.text).toContain("Fresh session (pid 4242)");
-  expect(result.text).toContain("there was nothing to restart");
+  expect(result.text).toContain("Instance 'build' restarted (pid 1111 → 4242)");
+  expect(result.text).toContain("Instance: build (pid 4242)");
 });

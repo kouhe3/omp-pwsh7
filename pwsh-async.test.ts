@@ -1184,6 +1184,7 @@ test("the private manager enforces the host's running-job cap", () => {
       command: "adopt",
       cwd: process.cwd(),
       sessionKey: "foreground",
+      ephemeral: true,
       startTime: Date.now(),
       output: "",
       timeoutSec: 0,
@@ -1341,4 +1342,88 @@ test("action 'list' appends the host's own jobs from the snapshot API", async ()
   expect(text).toContain("Host jobs (read proc://<id>)");
   expect(text).toContain("bg_7 running");
   expect(text).toContain("bg_6 completed");
+});
+
+test("async jobs run on a named instance and leave it alive", async () => {
+  const { tool } = makeTool();
+  const instance = `async-inst-${Date.now()}`;
+  const started = await tool.execute(
+    "call_async_instance",
+    {
+      command: "Start-Sleep -Milliseconds 100; 'ok'",
+      async: true,
+      instance,
+      cwd: process.cwd(),
+    },
+    undefined,
+    undefined,
+  );
+  const jobId = started.details.jobId ?? "";
+  expect(jobId).not.toBe("");
+  expect(started.content[0]?.text).toContain(`on instance '${instance}'`);
+
+  const waited = await tool.execute(
+    "call_async_instance_wait",
+    { jobId, action: "wait", timeout: 20 },
+    undefined,
+    undefined,
+  );
+  expect(waited.details.status).toBe("completed");
+  expect(waited.details.instance).toBe(instance);
+
+  const info = await tool.execute(
+    "call_async_instance_info",
+    { action: "info", instance },
+    undefined,
+    undefined,
+  );
+  expect(info.content[0]?.text).toContain(`Instance '${instance}'`);
+  expect(info.content[0]?.text).toContain("idle");
+
+  const killed = await tool.execute(
+    "call_async_instance_kill",
+    { action: "kill", instance },
+    undefined,
+    undefined,
+  );
+  expect(killed.content[0]?.text).toContain(`Killed instance '${instance}'`);
+
+  const list = await tool.execute(
+    "call_async_instance_list",
+    { action: "instances" },
+    undefined,
+    undefined,
+  );
+  expect(list.content[0]?.text).not.toContain(instance);
+});
+
+test("/pwsh lists, restarts, and kills a named instance", async () => {
+  const { tool, commands, ctx, ui } = makeTool();
+  const instance = `slash-inst-${Date.now()}`;
+  await tool.execute(
+    "call_slash_instance",
+    { command: "'primed'", instance, cwd: process.cwd() },
+    undefined,
+    undefined,
+  );
+
+  const handler = commands.get("pwsh")?.handler;
+  expect(handler).toBeDefined();
+  const run = async (args: string) => {
+    await handler!(args, ctx);
+    return ui.notices.at(-1) ?? "";
+  };
+
+  expect(await run("instances")).toContain(instance);
+  expect(await run(`info ${instance}`)).toContain("idle");
+  expect(await run(`restart ${instance}`)).toContain(
+    `Restarted instance '${instance}'`,
+  );
+  expect(await run(`kill ${instance}`)).toContain(
+    `Killed instance '${instance}'`,
+  );
+  expect(await run(`info ${instance}`)).toContain("does not exist");
+
+  // The default view shows the instance roster next to the job list.
+  expect(await run("")).toContain("No named pwsh instances");
 });

@@ -391,6 +391,7 @@ function adoption(options: Partial<AdoptJobOptions> = {}) {
       };
     },
     ...options,
+    ephemeral: options.ephemeral ?? true,
   };
   return { adoptOptions, abortController, folded, sinks };
 }

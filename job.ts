@@ -1,14 +1,19 @@
 /**
  * Background job management for pwsh.
  *
- * Each async job runs in an isolated worker session (`async:<jobId>`),
- * so long-running or blocking scripts do not tie up the default REPL session.
- * Completed jobs automatically deliver an `async-result` aside notification
- * to wake the model without polling.
+ * Each async job runs on the named instance it targets, or in a private
+ * one-shot worker (`async:<jobId>`). A job owns its instance until it settles:
+ * a one-shot worker is dropped, a named instance stays. Completed jobs
+ * automatically deliver an `async-result` aside notification to wake the model
+ * without polling.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { sanitizeTerminalText } from "./sanitize";
-import type { PwshRunResult, PwshSessionPool } from "./session";
+import {
+  namedInstanceKey,
+  type PwshRunResult,
+  type PwshSessionPool,
+} from "./session";
 
 /** Maximum output characters retained in-memory per background job (1 MB tail window). */
 export const MAX_JOB_OUTPUT_CHARS = 1024 * 1024;
@@ -44,6 +49,10 @@ export interface PwshJob {
   id: string;
   readonly command: string;
   readonly sessionKey: string;
+  /** Named instance the command runs on; absent for a one-shot worker. */
+  readonly instance?: string;
+  /** True when the job owns a private session that is dropped at settle. */
+  readonly ephemeral: boolean;
   readonly cwd: string;
   readonly startTime: number;
   readonly timeoutSec: number;
@@ -84,8 +93,12 @@ export type PwshWaitOutcome = "settled" | "timeout" | "aborted";
 export interface AdoptJobOptions {
   command: string;
   cwd: string;
-  /** Session the command already runs on — the persistent session for pwsh. */
+  /** Session the command already runs on. */
   sessionKey: string;
+  /** Named instance the command runs on; absent for a one-shot session. */
+  instance?: string;
+  /** The session is private to the command and must be dropped at settle. */
+  ephemeral: boolean;
   /** Wall-clock start of the command, before adoption, so elapsed time is honest. */
   startTime: number;
   /** Output captured before adoption. */
@@ -249,9 +262,9 @@ export async function runPwshJob(
     job.endTime = Date.now();
     // Settlement retires the runner; it does not cancel. A cancel or a timeout
     // already killed the tree inside `session.run`, so a process the finished
-    // command deliberately detached must survive — the same rule the stateless
+    // command deliberately detached must survive — the same rule the one-shot
     // foreground path follows.
-    pool.dispose(job.sessionKey, { tree: false });
+    if (job.ephemeral) pool.dispose(job.sessionKey, { tree: false });
   }
 }
 
@@ -285,6 +298,8 @@ export function pruneSettledJobs(
 export interface StartJobOptions {
   command: string;
   cwd: string;
+  /** Named instance to run on; absent starts a private one-shot worker. */
+  instance?: string;
   intent?: string;
   resolveIntent?: () => string | undefined;
   env?: Record<string, string>;
@@ -345,6 +360,7 @@ export function jobResultText(job: PwshJob, maxChars?: number): string {
   }
   return [
     `PowerShell background job '${job.id}' ${job.status} (${durationSec}s).`,
+    job.instance ? `Instance: ${job.instance}` : `Session: one-shot`,
     job.exitCode != null ? `Exit code: ${job.exitCode}` : undefined,
     outputSection,
     job.error?.trim() ? `Error:\n${job.error.trim()}` : undefined,
@@ -379,7 +395,8 @@ function jobRow(job: PwshJob, now: number, pids: readonly number[]): string {
   if (job.status === "running" && job.lastOutputAt != null) {
     facts.push(`last ${formatJobDuration(now - job.lastOutputAt)} ago`);
   }
-  return `  ${JOB_MARKERS[job.status]} ${job.id} ${job.status} ${facts.join(" · ")} — ${shown}`;
+  const target = job.instance ? ` on ${job.instance}` : "";
+  return `  ${JOB_MARKERS[job.status]} ${job.id} ${job.status}${target} ${facts.join(" · ")} — ${shown}`;
 }
 
 /**
@@ -464,7 +481,9 @@ export class PwshJobManager implements PwshJobsRuntime {
       );
     }
     const id = this.generateJobId();
-    const sessionKey = `async:${id}`;
+    const sessionKey = options.instance
+      ? namedInstanceKey(options.instance)
+      : `async:${id}`;
     const abortController = new AbortController();
     const startTime = Date.now();
 
@@ -482,6 +501,8 @@ export class PwshJobManager implements PwshJobsRuntime {
       id,
       command: options.command,
       sessionKey,
+      instance: options.instance,
+      ephemeral: options.instance === undefined,
       cwd: options.cwd,
       startTime,
       timeoutSec,
@@ -531,6 +552,8 @@ export class PwshJobManager implements PwshJobsRuntime {
       id,
       command: options.command,
       sessionKey: options.sessionKey,
+      instance: options.instance,
+      ephemeral: options.ephemeral,
       cwd: options.cwd,
       startTime: options.startTime,
       timeoutSec: options.timeoutSec,

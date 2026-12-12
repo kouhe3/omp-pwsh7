@@ -3,8 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { buildSessionKey, definePwshTool, runPwsh } from "./pwsh-tool";
-import { PwshSessionPool } from "./session";
+import { definePwshTool, runPwsh } from "./pwsh-tool";
+import {
+  MAX_NAMED_INSTANCES,
+  PwshSessionPool,
+  namedInstanceKey,
+} from "./session";
 import { getHighlighterInstance, highlightPowerShell } from "./syntax";
 
 // Every test here drives a real `pwsh` process; a restart case is a spawn, a
@@ -198,7 +202,7 @@ test("uses normal optional property names in the public tool schema", () => {
     "format",
     "width",
     "timeout",
-    "session",
+    "instance",
     "restart",
   ]);
 });
@@ -563,22 +567,22 @@ test("preserves session state after a streamed command", async () => {
   }
 });
 
-test("restart swaps the process and drops the session's state", async () => {
+test("restart swaps the process and drops the instance's state", async () => {
   const pool = new PwshSessionPool({
     runnerPath: `${import.meta.dir}/runner.ps1`,
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-state-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "$restartMarker = 'kept'", session, cwd }, pool);
+    const instance = `restart-state-${Date.now()}`;
+    const key = namedInstanceKey(instance);
+    await runPwsh({ command: "$restartMarker = 'kept'", instance, cwd }, pool);
     const oldPid = pool.pidFor(key)[0];
     expect(oldPid).toBeGreaterThan(0);
 
     const result = await runPwsh(
       {
         command: "if ($restartMarker) { 'kept' } else { 'gone' }",
-        session,
+        instance,
         cwd,
         restart: true,
       },
@@ -587,7 +591,9 @@ test("restart swaps the process and drops the session's state", async () => {
 
     expect(result.isError).toBe(false);
     expect(result.text).toContain("gone");
-    expect(result.text).toContain(`Session restarted (pid ${oldPid} →`);
+    expect(result.text).toContain(
+      `Instance '${instance}' restarted (pid ${oldPid} →`,
+    );
     const newPid = pool.pidFor(key)[0];
     expect(newPid).toBeGreaterThan(0);
     expect(newPid).not.toBe(oldPid);
@@ -602,13 +608,13 @@ test("a restart with no command only swaps the process", async () => {
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-bare-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "Write-Output 'primed'", session, cwd }, pool);
+    const instance = `restart-bare-${Date.now()}`;
+    const key = namedInstanceKey(instance);
+    await runPwsh({ command: "Write-Output 'primed'", instance, cwd }, pool);
     const oldPid = pool.pidFor(key)[0];
     expect(oldPid).toBeGreaterThan(0);
 
-    const result = await runPwsh({ session, cwd, restart: true }, pool);
+    const result = await runPwsh({ instance, cwd, restart: true }, pool);
 
     expect(result.isError).toBeUndefined();
     const newPid = pool.pidFor(key)[0];
@@ -628,7 +634,7 @@ test("restart releases a file the old process still holds open", async () => {
   const locked = path.join(dir, "locked.bin");
   try {
     const cwd = process.cwd();
-    const session = `restart-lock-${Date.now()}`;
+    const instance = `restart-lock-${Date.now()}`;
     // A handle opened with FileShare.None keeps the file undeletable for as long
     // as the session lives - the shape of the Add-Type lock that motivated
     // `restart`, minus the assembly compile.
@@ -639,7 +645,7 @@ test("restart releases a file the old process still holds open", async () => {
           `Remove-Item -LiteralPath '${locked}' -Force -ErrorAction SilentlyContinue`,
           `Test-Path -LiteralPath '${locked}'`,
         ].join("; "),
-        session,
+        instance,
         cwd,
       },
       pool,
@@ -649,7 +655,7 @@ test("restart releases a file the old process still holds open", async () => {
     const released = await runPwsh(
       {
         command: `Remove-Item -LiteralPath '${locked}' -Force -ErrorAction SilentlyContinue; Test-Path -LiteralPath '${locked}'`,
-        session,
+        instance,
         cwd,
         restart: true,
       },
@@ -669,9 +675,8 @@ test("a restart adopts a session created while the old one was dying", async () 
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-race-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "$raced = 1", session, cwd }, pool);
+    const key = `restart-race-${Date.now()}`;
+    pool.getOrCreate(key, cwd);
 
     // `restart` drops the key and then awaits the kill; a caller arriving in
     // that window installs a session of its own. Overwriting it would orphan
@@ -695,9 +700,8 @@ test("a restart fails the command it killed instead of timing it out", async () 
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-inflight-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    const live = pool.getOrCreate(key, cwd);
+    const instance = `restart-inflight-${Date.now()}`;
+    const live = pool.named(instance, cwd).session;
     await live.run({ code: "Write-Output 'primed'" }, {});
 
     // run() registers the request synchronously, so busy is already true here:
@@ -708,7 +712,7 @@ test("a restart fails the command it killed instead of timing it out", async () 
     );
     expect(live.busy).toBe(true);
 
-    await runPwsh({ session, cwd, restart: true }, pool);
+    await runPwsh({ instance, cwd, restart: true }, pool);
 
     const killed = await inflight;
     expect(killed.dead).toBe(true);
@@ -727,7 +731,7 @@ test("a restart reports a fresh process that failed to start", async () => {
   try {
     const result = await runPwsh(
       {
-        session: `restart-nostart-${Date.now()}`,
+        instance: `restart-nostart-${Date.now()}`,
         cwd: process.cwd(),
         restart: true,
       },
@@ -737,6 +741,126 @@ test("a restart reports a fresh process that failed to start", async () => {
     expect(result.isError).toBe(true);
     expect(result.text).toContain("did not start");
     expect(result.details.dead).toBe(true);
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("a named instance keeps state across calls; a one-shot call does not", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    const cwd = process.cwd();
+    const instance = `state-${Date.now()}`;
+    await runPwsh(
+      { command: "$stateValue = 'kept'", instance, cwd },
+      pool,
+    );
+    const firstPid = pool.instance(instance)?.pid;
+    expect(firstPid).toBeGreaterThan(0);
+
+    const kept = await runPwsh(
+      { command: "if ($stateValue) { 'kept' } else { 'gone' }", instance, cwd },
+      pool,
+    );
+    expect(kept.text).toContain("kept");
+    expect(kept.text).toContain(`Instance: ${instance} (pid ${firstPid})`);
+    expect(pool.instance(instance)?.pid).toBe(firstPid);
+
+    const oneShot = await runPwsh(
+      { command: "$stateValue = 'temp'", cwd },
+      pool,
+    );
+    const gone = await runPwsh(
+      { command: "if ($stateValue) { 'kept' } else { 'gone' }", cwd },
+      pool,
+    );
+    expect(gone.text).toContain("gone");
+    expect(oneShot.text).toContain("Session: one-shot");
+    expect(gone.details.sessionKey).not.toBe(oneShot.details.sessionKey);
+    expect(pool.pidFor(oneShot.details.sessionKey)).toEqual([]);
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("the same instance name from another cwd is rejected until restarted there", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  // An existing directory other than the project root; no cleanup to race.
+  const other = os.tmpdir();
+  try {
+    const cwd = process.cwd();
+    const instance = `cwd-${Date.now()}`;
+    await runPwsh({ command: "1", instance, cwd }, pool);
+
+    const rejected = await runPwsh(
+      { command: "1", instance, cwd: other },
+      pool,
+    );
+    expect(rejected.isError).toBe(true);
+    expect(rejected.text).toContain("was created in");
+
+    // Restarting it in the new directory is the documented way to move it.
+    const moved = await runPwsh(
+      { command: "1", instance, cwd: other, restart: true },
+      pool,
+    );
+    expect(moved.isError).toBe(false);
+    expect(pool.instance(instance)?.cwd).toBe(other);
+
+    // Move it back off the temp directory and await the old process's kill, so
+    // no process keeps the directory as its cwd after the test.
+    await pool.restartInstance(instance, cwd);
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("named instances are capped", () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    for (let i = 0; i < MAX_NAMED_INSTANCES; i += 1) {
+      pool.named(`cap-${i}`, process.cwd());
+    }
+    expect(() => pool.named("cap-over", process.cwd())).toThrow(
+      "Named instance limit reached",
+    );
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("kill forgets the name; restart replaces the process", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    const cwd = process.cwd();
+    const instance = `lifecycle-${Date.now()}`;
+    await runPwsh({ command: "$life = 1", instance, cwd }, pool);
+    const oldPid = pool.instance(instance)?.pid;
+    expect(oldPid).toBeGreaterThan(0);
+
+    const killed = pool.killInstance(instance);
+    expect(killed?.pid).toBe(oldPid);
+    expect(pool.instance(instance)).toBeUndefined();
+
+    const reborn = await runPwsh(
+      { command: "if ($life) { 'kept' } else { 'gone' }", instance, cwd },
+      pool,
+    );
+    expect(reborn.text).toContain("gone");
+    expect(pool.instance(instance)?.pid).not.toBe(oldPid);
+
+    const beforeRestart = pool.instance(instance)?.pid;
+    const restarted = await pool.restartInstance(instance, cwd);
+    expect(restarted.previousPid).toBe(beforeRestart);
+    expect(restarted.session.pid).not.toBe(beforeRestart);
   } finally {
     pool.disposeAll();
   }
@@ -899,7 +1023,7 @@ test("a timeout cancels the whole tree, detached child included", async () => {
   }
 });
 
-test("a finished stateless call leaves its Start-Process child running", async () => {
+test("a finished one-shot call leaves its Start-Process child running", async () => {
   const pool = new PwshSessionPool({
     runnerPath: `${import.meta.dir}/runner.ps1`,
   });
@@ -1575,9 +1699,9 @@ test("renderCall survives a non-string intent from the streamed args", () => {
   expect(complete.join("\n")).toContain("PowerShell 7");
 });
 
-test("rejects a session name whose control characters could alias another pool key", async () => {
-  // `buildSessionKey` joins cwd and session with "\n", so `("a\nb", "c")` and
-  // `("a", "b\nc")` would otherwise collide onto one process and share its state.
+test("rejects an instance name whose control characters could alias another pool key", async () => {
+  // Pool keys are built from the instance name; a newline could make distinct
+  // names collide onto one process and share its state.
   const pool = {
     getOrCreate: () => {
       throw new Error("pool touched for an invalid session key");
@@ -1588,7 +1712,7 @@ test("rejects a session name whose control characters could alias another pool k
     pidFor: () => [] as number[],
   };
   const result = await runPwsh(
-    { command: "Write-Output 1", session: "a\nb", cwd: process.cwd() },
+    { command: "Write-Output 1", instance: "a\nb", cwd: process.cwd() },
     pool as never,
   );
 

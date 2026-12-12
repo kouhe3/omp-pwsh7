@@ -40,7 +40,7 @@ import {
   type StartJobOptions,
 } from "./job";
 import { sanitizeTerminalText } from "./sanitize";
-import type { PwshSessionPool } from "./session";
+import { namedInstanceKey, type PwshSessionPool } from "./session";
 
 /** Running-progress text cap, matching bash's 50 KiB streaming preview. */
 const PROGRESS_TAIL_CHARS = 50 * 1024;
@@ -224,9 +224,11 @@ export class HostPwshJobs implements PwshJobsRuntime {
 
   startJob(options: StartJobOptions): PwshJob {
     const controller = new AbortController();
-    // One pooled session per job, disposed on settle — the same isolation the
-    // private manager gives a background command.
-    const sessionKey = `async-host:${++this.#seq}`;
+    // A named instance runs the job on its own session; otherwise the job gets
+    // a private one-shot worker, dropped at settle like the private manager's.
+    const sessionKey = options.instance
+      ? namedInstanceKey(options.instance)
+      : `async-host:${++this.#seq}`;
     const timeoutSec = options.timeoutSec ?? DEFAULT_TIMEOUT_SEC;
     const settled = Promise.withResolvers<PwshJob>();
     const job: PwshJob = {
@@ -235,6 +237,8 @@ export class HostPwshJobs implements PwshJobsRuntime {
       id: `pwsh_pending_${this.#seq}`,
       command: options.command,
       sessionKey,
+      instance: options.instance,
+      ephemeral: options.instance === undefined,
       cwd: options.cwd,
       startTime: Date.now(),
       timeoutSec,
@@ -318,6 +322,8 @@ export class HostPwshJobs implements PwshJobsRuntime {
       id: `pwsh_pending_${++this.#seq}`,
       command: options.command,
       sessionKey: options.sessionKey,
+      instance: options.instance,
+      ephemeral: options.ephemeral,
       cwd: options.cwd,
       startTime: options.startTime,
       timeoutSec: options.timeoutSec,
