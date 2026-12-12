@@ -18,6 +18,7 @@ import {
   TOOL_LABEL,
   callTitle,
   commandBlock,
+  isPwshState,
   renderCard,
   renderPendingRow,
   type PwshRenderOptions,
@@ -1196,9 +1197,11 @@ export function definePwshTool(pi: ExtensionAPI) {
       args?: PwshParams,
     ) {
       const d = result.details;
-      if (!d) {
-        // Partial/pending result (onUpdate fired, no details yet): args are
-        // complete by now, so keep the command visible.
+      if (!d || !isPwshState(d.state)) {
+        // Partial/pending result: the host coerces an update that carried no
+        // details to `{}` (`coerceToolResult`), so `details` can be truthy and
+        // still not be a PwshDetails. Args are complete by now, so keep the
+        // command visible instead of drawing a status row without a state.
         const label = callTitle(args);
         return {
           render: (width: number) =>

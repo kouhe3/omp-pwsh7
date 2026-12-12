@@ -1426,6 +1426,29 @@ test("renderResult before details arrive shows cwd only when the call asked for 
   expect(withCwd).toContain(customCwd);
 });
 
+test("renderResult keeps the command when the host coerces an empty-details update", () => {
+  // The agent loop's `coerceToolResult` turns an `onUpdate` that carried no
+  // details into `{}` (not undefined), which the first frame of every call
+  // looks like. That object must draw the pending command rows, not a status
+  // row: `OUTCOME_LOOK[undefined]` used to throw and the host replaced the
+  // whole result part with an "extension render failed" row.
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      // The host hands this back as `{}` after coercing a details-less update.
+      { details: {} as never },
+      { expanded: false, isPartial: true },
+      theme,
+      { i: "Running Get-Date", command: "Get-Date" },
+    )
+    .render(120);
+
+  const rendered = plainRows(rows).join("\n");
+  expect(rendered).toContain("Get-Date");
+  expect(rendered).toContain("Running Get-Date");
+  expect(rendered).not.toContain("undefined");
+});
+
 test("renderResult titles the merged card with the intent and no cwd the call did not ask for", () => {
   const tool = definePwshTool({ zod: zStub } as never);
   const details = {

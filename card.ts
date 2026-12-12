@@ -280,6 +280,21 @@ const OUTCOME_LOOK: Record<
   },
 };
 
+/**
+ * Whether `state` names one of the card's status rows.
+ *
+ * A renderer can be handed a partial frame whose details the host's agent loop
+ * coerced to `{}` (`coerceToolResult`, for an update that carried none), so the
+ * card gate validates the state before trusting the rest of the object.
+ */
+export function isPwshState(state: unknown): state is PwshState {
+  return (
+    state === "running" ||
+    state === "steered" ||
+    (typeof state === "string" && Object.hasOwn(OUTCOME_LOOK, state))
+  );
+}
+
 /** Status row: icon + state, exit code, timing and job id (state-aware). */
 function renderStatusLabel(
   d: PwshDetails,
