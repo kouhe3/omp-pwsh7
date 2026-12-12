@@ -5,7 +5,11 @@ import {
   type HostAsyncJobRunContext,
   type HostAsyncJobs,
 } from "./host-jobs";
-import { getJobManager, resetJobManager } from "./pwsh-tool";
+import {
+  configureJobsRuntime,
+  getJobsRuntime,
+  resetJobsRuntime,
+} from "./jobs-runtime";
 import {
   MAX_RETAINED_SETTLED_JOBS,
   type AdoptJobOptions,
@@ -104,29 +108,30 @@ test("feature detection requires both halves of the host surface", () => {
 test("the tool uses the host runtime when the session exposes one", () => {
   const host = fakeHost();
   // Other files in the suite leave a runtime (and its job records) behind.
-  resetJobManager();
+  configureJobsRuntime({} as PwshSessionPool);
+  resetJobsRuntime();
   try {
     // No surface on the context (stock omp): the private manager keeps jobs.
-    const local = getJobManager(undefined, {});
+    const local = getJobsRuntime({});
     expect(local.resultDelivery).toBe("self");
     // The same session later hands a context carrying the surface: with no jobs
     // started yet, the runtime upgrades instead of leaving jobs host-invisible.
-    const upgraded = getJobManager(undefined, { asyncJobs: host.surface });
+    const upgraded = getJobsRuntime({ asyncJobs: host.surface });
     expect(upgraded.resultDelivery).toBe("host");
     expect(upgraded).not.toBe(local);
   } finally {
-    resetJobManager();
+    resetJobsRuntime();
   }
 
   try {
     // A register-only surface is refused outright: without cancel, a kill would
     // be reported as a failed job and delivered as an error.
-    const registerOnly = getJobManager(undefined, {
+    const registerOnly = getJobsRuntime({
       asyncJobs: { register: () => "host-1" },
     });
     expect(registerOnly.resultDelivery).toBe("self");
   } finally {
-    resetJobManager();
+    resetJobsRuntime();
   }
 });
 

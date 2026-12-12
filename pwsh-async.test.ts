@@ -2,10 +2,9 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
   definePwshTool,
-  getJobManager,
-  resetJobManager,
   runPwsh,
 } from "./pwsh-tool";
+import { getJobsRuntime, resetJobsRuntime } from "./jobs-runtime";
 import {
   MAX_RUNNING_JOBS,
   MAX_RETAINED_SETTLED_JOBS,
@@ -211,7 +210,7 @@ test("starts an async job immediately without blocking and delivers result via s
   expect(details.state).toBe("running");
 
   // Await deterministic job settlement promise without using real wall-clock sleeps
-  const job = getJobManager().getJob(jobId);
+  const job = getJobsRuntime().getJob(jobId);
   expect(job).toBeDefined();
   await job?.settled;
 
@@ -409,7 +408,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
   const { jobId } = await startJob("call_async_short", {
     command: "Write-Output 'quick'",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   // Inspect status of completed job
   const statusRes = await tool.execute(
@@ -606,7 +605,7 @@ test("renders a timed-out job as timed out, not failed", () => {
 
 test("injects pi into existing jobManager singleton and sends completion", async () => {
   // Simulate early access without pi (e.g. shutdown hook or inspect before tool run)
-  const earlyJm = getJobManager();
+  const earlyJm = getJobsRuntime();
   expect(earlyJm).toBeDefined();
 
   // Now define tool with valid pi
@@ -614,7 +613,7 @@ test("injects pi into existing jobManager singleton and sends completion", async
   const { jobId } = await startJob("call_early_singleton", {
     command: "Write-Output 'singleton notified'",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBeGreaterThan(0);
   expect(messageText(sentMessages[0])).toContain("singleton notified");
@@ -626,7 +625,7 @@ test("truncates large job output in deliverCompletion prompt to prevent context 
   const { jobId } = await startJob("call_large_output", {
     command: "'A' * 30000",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBe(1);
   const content = messageText(sentMessages[0]);
@@ -640,7 +639,7 @@ test("preserves original timeoutSec when inspecting job status", async () => {
     command: "Write-Output 'timeout test'",
     timeout: 300,
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   const statusRes = await tool.execute(
     "call_check_timeout",
@@ -691,7 +690,7 @@ test("normalizes default timeout to bash's 300s and allows 0 to disable it", asy
     command: "Write-Output 'default timeout'",
   });
   expect(defaultStart.res.details?.timeoutSec).toBe(300);
-  const defaultJob = getJobManager().getJob(defaultStart.jobId);
+  const defaultJob = getJobsRuntime().getJob(defaultStart.jobId);
   expect(defaultJob?.timeoutSec).toBe(300);
   await defaultJob?.settled;
 
@@ -701,7 +700,7 @@ test("normalizes default timeout to bash's 300s and allows 0 to disable it", asy
     timeout: 0,
   });
   expect(zeroStart.res.details?.timeoutSec).toBe(0);
-  const zeroJob = getJobManager().getJob(zeroStart.jobId);
+  const zeroJob = getJobsRuntime().getJob(zeroStart.jobId);
   expect(zeroJob?.timeoutSec).toBe(0);
   await zeroJob?.settled;
 });
@@ -715,7 +714,7 @@ test("sanitizes async completion notification label and preserves command in sta
   });
 
   expect(res.details.command).toBe(multiLineCmd);
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBe(1);
   const msg = sentMessages[0]?.message;
@@ -774,7 +773,7 @@ test("a wait timeout detaches the waiter so a later completion still delivers", 
   expect(sentMessages.length).toBe(0);
 
   // The detached waiter must not swallow the completion notice.
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(sentMessages.length).toBe(1);
 });
 
@@ -848,7 +847,7 @@ test("abort signal interrupts 'wait' action and detaches waiter so later complet
   expect(waitRes.content[0]?.text).toContain("still running");
   expect(sentMessages.length).toBe(0);
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(sentMessages.length).toBe(1);
 });
 
@@ -877,7 +876,7 @@ test("action 'wait' on an already settled job returns the shared snapshot withou
     command: "Write-Output 'settled-before-wait'",
   });
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   // The job completed with no waiter attached, so the aside went out once.
   expect(sentMessages.length).toBe(1);
 
@@ -958,7 +957,7 @@ test("a wait racing job-manager disposal reports the killed job instead of not-f
     undefined,
     undefined,
   );
-  resetJobManager();
+  resetJobsRuntime();
   const waitRes = await waitPromise;
 
   expect(waitRes.details.state).toBe("killed");
@@ -1024,7 +1023,7 @@ test("an async job that calls exit 0 still reports success", async () => {
 test("publishes the pwsh job count in the footer and clears it when the pool drains", async () => {
   const { startJob, fireStart, ui } = makeTool();
   // Drop anything an earlier test left running so the count is exact.
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_footer_count", {
     command: "Start-Sleep -Milliseconds 400",
@@ -1039,13 +1038,13 @@ test("publishes the pwsh job count in the footer and clears it when the pool dra
 
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", "pwsh 1 running"]);
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", undefined]);
 });
 
 test("registers /pwsh and lists running jobs with their intent", async () => {
   const { startJob, commands, ctx, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_job_list", {
     command: "Start-Sleep -Milliseconds 400",
@@ -1060,12 +1059,12 @@ test("registers /pwsh and lists running jobs with their intent", async () => {
   expect(report).toContain(jobId);
   expect(report).toContain("Sleeping briefly");
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 });
 
 test("labels a listed job from the intent recorded on tool_execution_start", async () => {
   const { tool, fireStart, commands, ctx, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   // `i` is stripped from the parameters before `execute` runs under intent
   // tracing, so the label can only come from what the start event recorded —
@@ -1085,7 +1084,7 @@ test("labels a listed job from the intent recorded on tool_execution_start", asy
     args: { ...executeArgs },
     intent: "Sleeping late",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   await commands.get("pwsh")!.handler("", ctx);
   const report = ui.notices.at(-1) ?? "";
@@ -1095,7 +1094,7 @@ test("labels a listed job from the intent recorded on tool_execution_start", asy
 
 test("a subagent context cannot hijack the footer slot from the interactive session", async () => {
   const { startJob, fireStart, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_parent", {
     command: "Start-Sleep -Milliseconds 300",
@@ -1117,7 +1116,7 @@ test("a subagent context cannot hijack the footer slot from the interactive sess
     noUiCtx,
   );
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", undefined]);
 });
 
@@ -1242,7 +1241,7 @@ test("the private manager enforces the host's running-job cap", () => {
 
 test("action 'list' enumerates jobs without a jobId", async () => {
   const { tool, startJob } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const empty = await tool.execute(
     "call_list_empty",
@@ -1307,7 +1306,7 @@ test("an async start reads like bash's background notice", async () => {
   );
   expect(text).toContain("killed once it has run 300s in total");
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 });
 
 /** A tool context exposing only the published host's read surface. */
@@ -1370,7 +1369,7 @@ test("a host job id reports its owner and the proc:// path instead of not-found"
 
 test("action 'list' appends the host's own jobs from the snapshot API", async () => {
   const { tool } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const res = await tool.execute(
     "call_list_host_jobs",

@@ -12,7 +12,6 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ExtensionRows,
-  ToolExecutionStartEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import {
   STEERED_NOTICE,
@@ -34,16 +33,13 @@ import {
   type SessionHost,
 } from "./session";
 import {
-  HostPwshJobs,
   findHostJob,
-  hostAsyncJobs,
   hostJobHint,
   hostJobsReport,
 } from "./host-jobs";
 import {
   DEFAULT_TIMEOUT_SEC,
   MAX_JOB_OUTPUT_CHARS,
-  PwshJobManager,
   appendPwshJobOutput,
   jobOutcome,
   jobsReport,
@@ -51,28 +47,23 @@ import {
   type PwshJobsRuntime,
 } from "./job";
 import {
+  configureJobsRuntime,
+  getJobsRuntime,
+  setJobsChangedListener,
+} from "./jobs-runtime";
+import { createJobsSurface } from "./jobs-surface";
+import {
   TOOL_INTERRUPT_ABORT_REASON,
   raceForegroundWait,
   resolveAutoBackgroundWaitMs,
 } from "./auto-background";
-import {
-  PWSH_COMMAND_USAGE,
-  SETTINGS_UNAVAILABLE_TEXT,
-  formatBackgroundReport,
-  formatThresholdReport,
-  parsePwshCommand,
-  pwshArgumentCompletions,
-} from "./command";
 import {
   busyInstanceText,
   holderFor,
   runInstanceVerb,
 } from "./instances";
 import {
-  describeAutoBackground,
   readAutoBackgroundSettings,
-  setAutoBackgroundEnabled,
-  setAutoBackgroundThresholdMs,
   settingsScopeOf,
 } from "./settings";
 
@@ -775,9 +766,6 @@ function stateOfJob(job: PwshJob): PwshState {
 // through `card.ts` (host instance of pi-tui, see the import at the top).
 // ---------------------------------------------------------------------------
 
-/** Footer key for the pwsh job count. One key per extension feature. */
-const JOBS_STATUS_KEY = "pwsh-jobs";
-
 /**
  * Intent per tool-call id, for labels read long after `execute` returned.
  *
@@ -805,216 +793,21 @@ function rememberCallIntent(toolCallId: string, intent: string): void {
   }
 }
 
-/**
- * Live UI context, captured from the first tool event. Hook status is
- * push-based — the host renders the last string it was handed and polls
- * nothing — so the context is kept to refresh the footer when a job settles
- * with no tool event of its own.
- */
-let jobsStatusCtx: ExtensionContext | undefined;
-
-/**
- * Publish the pwsh job count in the footer, clearing the segment at zero.
- *
- * The host's own job badge reads `AsyncJobManager` (bash/task/eval jobs) and
- * cannot see the extension's pool, so the count goes out as a hook status
- * (`ctx.ui.setStatus` → the status line's `status` segment).
- */
-function refreshJobsStatus(ctx?: ExtensionContext): void {
-  // Only a UI-bearing context may own the footer slot. A subagent session
-  // re-binds this module's factories without re-importing it, so module state
-  // is shared with the child — and the child's context reports `hasUI: false`
-  // against a no-op UI (`runner.ts`: `#uiContext !== noOpUIContext`). Letting
-  // it overwrite the slot would freeze the interactive footer, because the
-  // reset a settling job writes would land on that no-op UI.
-  if (ctx?.hasUI === true) jobsStatusCtx = ctx;
-  const ui = jobsStatusCtx?.ui;
-  if (!ui) return;
-  const running =
-    jobsRuntime?.listJobs().filter((job) => job.status === "running").length ??
-    0;
-  ui.setStatus(
-    JOBS_STATUS_KEY,
-    running > 0 ? `pwsh ${running} running` : undefined,
-  );
-}
-
-/**
- * Footer count and `/pwsh` listing for the pwsh pool.
- *
- * `tool_execution_start` also captures the card title's intent: the event
- * carries the host's own `intent` plus the exact args object the renderers
- * receive *after* intent tracing stripped `i` (see `card.ts` `intentsByArgs`).
- *
- * The `typeof` guards keep the test stubs working: `definePwshTool` is also
- * called with a schema-only host object, where neither bus exists.
- */
-function installJobsUi(pi: ExtensionAPI): void {
-  // The listener outlives the runtime it was installed on: `refreshJobsStatus`
-  // reads whatever runtime is current, so a later host-backed swap keeps the
-  // footer live.
-  jobsChangedListener = () => refreshJobsStatus();
-  jobsRuntime?.setJobsChangedListener(jobsChangedListener);
-  if (typeof pi.on === "function") {
-    pi.on(
-      "tool_execution_start",
-      (event: ToolExecutionStartEvent, ctx: ExtensionContext) => {
-        if (event.toolName !== "pwsh") return;
-        rememberIntent(event.args, event.intent);
-        rememberCallIntent(event.toolCallId, oneLineIntent(event.intent));
-        refreshJobsStatus(ctx);
-      },
-    );
-    pi.on("tool_execution_end", (event, ctx) => {
-      if (event.toolName === "pwsh") refreshJobsStatus(ctx);
-    });
-  }
-  if (typeof pi.registerCommand === "function") {
-    // `/pwsh` is both the jobs listing and the tool's settings surface: the
-    // `/settings` panel cannot show settings an extension registered (see
-    // `command.ts`), so the mode switch and the threshold are edited here.
-    pi.registerCommand("pwsh", {
-      description:
-        "List PowerShell jobs or named instances, manage an instance, or configure auto-backgrounding (/pwsh instances, /pwsh restart <name>, /pwsh background on|off)",
-      getArgumentCompletions: (prefix: string) =>
-        pwshArgumentCompletions(prefix ?? ""),
-      handler: async (args: string, ctx: ExtensionContext) => {
-        refreshJobsStatus(ctx);
-        const command = parsePwshCommand(args ?? "");
-        const scope = settingsScopeOf(pi);
-        const notify = (text: string) => ctx.ui.notify(text, "info");
-        const manager = getJobManager(undefined, ctx);
-        switch (command.kind) {
-          case "jobs":
-            {
-              const jobs = manager.listJobs();
-              const roster = await runInstanceVerb(getPool(), manager, {
-                kind: "list",
-              });
-              notify(
-                [
-                  jobsReport(jobs, Date.now(), (job) =>
-                    manager.pidsFor(job),
-                  ),
-                  roster.text,
-                ].join("\n\n"),
-              );
-            }
-            return;
-          case "killJob": {
-            const job = manager.getJob(command.jobId);
-            if (!job) {
-              notify(`Job '${command.jobId}' not found.`);
-              return;
-            }
-            if (job.status !== "running") {
-              notify(`Job '${job.id}' is not running (status: ${job.status}).`);
-              return;
-            }
-            manager.killJob(job.id);
-            notify(
-              job.instance
-                ? `Killed job '${job.id}'; instance '${job.instance}' was reset and will start empty on its next use.`
-                : `Killed job '${job.id}'.`,
-            );
-            return;
-          }
-          case "help":
-            notify(PWSH_COMMAND_USAGE);
-            return;
-          case "instances":
-            notify(
-              (await runInstanceVerb(getPool(), manager, { kind: "list" }))
-                .text,
-            );
-            return;
-          case "info":
-            notify(
-              (
-                await runInstanceVerb(getPool(), manager, {
-                  kind: "info",
-                  name: command.name,
-                })
-              ).text,
-            );
-            return;
-          case "killInstance":
-            notify(
-              (
-                await runInstanceVerb(getPool(), manager, {
-                  kind: "kill",
-                  name: command.name,
-                })
-              ).text,
-            );
-            return;
-          case "restartInstance":
-            notify(
-              (
-                await runInstanceVerb(getPool(), manager, {
-                  kind: "restart",
-                  name: command.name,
-                })
-              ).text,
-            );
-            return;
-          case "showBackground":
-          case "setBackground": {
-            if (
-              command.kind === "setBackground" &&
-              !setAutoBackgroundEnabled(scope, command.enabled)
-            ) {
-              notify(SETTINGS_UNAVAILABLE_TEXT);
-              return;
-            }
-            // Read back rather than echoing the argument, so the report shows
-            // what the layers resolved (a project config can still outrank the
-            // global write).
-            notify(formatBackgroundReport(describeAutoBackground(scope)));
-            return;
-          }
-          case "showThreshold":
-          case "setThreshold":
-          case "resetThreshold": {
-            if (
-              command.kind !== "showThreshold" &&
-              !setAutoBackgroundThresholdMs(
-                scope,
-                command.kind === "setThreshold"
-                  ? command.thresholdMs
-                  : undefined,
-              )
-            ) {
-              notify(SETTINGS_UNAVAILABLE_TEXT);
-              return;
-            }
-            notify(formatThresholdReport(describeAutoBackground(scope)));
-            return;
-          }
-          case "needsName":
-            notify(
-              `Missing instance name for /pwsh ${command.action}.\n\n${PWSH_COMMAND_USAGE}`,
-            );
-            return;
-          case "needsJobId":
-            notify(
-              `Missing job id for /pwsh ${command.action}.\n\n${PWSH_COMMAND_USAGE}`,
-            );
-            return;
-          case "unknown":
-            notify(
-              `Unknown /pwsh argument '${command.token}'.\n\n${PWSH_COMMAND_USAGE}`,
-            );
-            return;
-        }
-      },
-    });
-  }
-}
-
 export function definePwshTool(pi: ExtensionAPI) {
-  // Ensure the background job manager is initialized and bound to the host ExtensionAPI.
-  installJobsUi(pi);
+  // Bind the extension-scoped pool and runtime source, then wire the human
+  // surface (footer + /pwsh). The start listener records each call's intent so
+  // the tool can still label a job by call id.
+  configureJobsRuntime(getPool(), pi);
+  createJobsSurface({
+    pi,
+    pool: getPool(),
+    getRuntime: (ctx) => getJobsRuntime(ctx),
+    setChangedListener: setJobsChangedListener,
+    onCallStart: (event) => {
+      rememberIntent(event.args, event.intent);
+      rememberCallIntent(event.toolCallId, oneLineIntent(event.intent));
+    },
+  }).install();
   const z = pi.zod;
   // The effective settings instance carrying every config layer. Read once here
   // for the description, and per call for the switch itself, so a config edit
@@ -1119,7 +912,7 @@ export function definePwshTool(pi: ExtensionAPI) {
       ctx?: ExtensionContext,
     ): Promise<PwshToolResult> {
       const pool = getPool();
-      const jm = getJobManager(pi, ctx);
+      const jm = getJobsRuntime(ctx);
       const cwd = params.cwd ?? process.cwd();
       const instance = normalizeInstanceName(params.instance);
 
@@ -1391,7 +1184,7 @@ export function definePwshTool(pi: ExtensionAPI) {
       // Session lifecycle cleanup: kill pwsh subprocesses on shutdown so no
       // orphan processes survive the omp session.
       if (event.reason === "shutdown") {
-        getJobManager(undefined, ctx).disposeAll();
+        getJobsRuntime(ctx).disposeAll();
         getPool().disposeAll();
       }
     },
@@ -1470,67 +1263,8 @@ function getPool(): PwshSessionPool {
   return pool;
 }
 
-/**
- * The subset of the host context runtime selection reads. Declared structurally
- * because `asyncJobs` exists only on patched omp — the published
- * `ExtensionContext` this extension compiles against has no such field, and a
- * stock session never sets it.
- */
-export type JobsRuntimeContext = ExtensionContext | { asyncJobs?: unknown };
+// The tool module owns the extension's pool; bind it before any listener or
+// early inspector asks for the runtime. `definePwshTool` later adds the host
+// handle.
+configureJobsRuntime(getPool());
 
-/** The background-job runtime in use, created from the first context that has one. */
-let jobsRuntime: PwshJobsRuntime | null = null;
-/** Footer refresh callback, kept across a runtime swap (see `installJobsUi`). */
-let jobsChangedListener: (() => void) | undefined;
-let jobsPi: ExtensionAPI | undefined;
-
-/**
- * Pick the job runtime from the session's capabilities, and return it.
- *
- * With omp's scoped async-job surface (`ctx.asyncJobs`) pwsh jobs are first
- * class: a jobs-sheet row with the live pid and progress, the session's
- * running-job cap, cancellation from either side, and host-owned completion
- * delivery. Stock omp exposes no such surface, so the private
- * {@link PwshJobManager} keeps the feature working there.
- *
- * The choice is made on the first call carrying a context — starting a job
- * requires one — and the local runtime is only replaced while it holds no jobs,
- * so an upgrade can never orphan a record.
- */
-export function getJobManager(
-  pi?: ExtensionAPI,
-  ctx?: JobsRuntimeContext,
-): PwshJobsRuntime {
-  if (pi) jobsPi = pi;
-  const host = hostAsyncJobs(ctx);
-  if (!jobsRuntime) {
-    jobsRuntime = createJobsRuntime(host);
-  } else if (
-    host &&
-    jobsRuntime.resultDelivery === "self" &&
-    jobsRuntime.listJobs().length === 0
-  ) {
-    jobsRuntime = createJobsRuntime(host);
-  }
-  // The private manager delivers its own asides, so it needs the API handle;
-  // a runtime created before `definePwshTool` ran must still be injected.
-  if (pi && jobsRuntime instanceof PwshJobManager) {
-    jobsRuntime.setExtensionApi(pi);
-  }
-  return jobsRuntime;
-}
-
-function createJobsRuntime(
-  host: ReturnType<typeof hostAsyncJobs>,
-): PwshJobsRuntime {
-  const runtime: PwshJobsRuntime = host
-    ? new HostPwshJobs(host, getPool())
-    : new PwshJobManager(getPool(), jobsPi);
-  runtime.setJobsChangedListener(jobsChangedListener);
-  return runtime;
-}
-
-export function resetJobManager(): void {
-  jobsRuntime?.disposeAll();
-  jobsRuntime = null;
-}
