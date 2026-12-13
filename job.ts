@@ -590,7 +590,7 @@ export function jobResultText(job: PwshJob, maxChars?: number): string {
 }
 
 /** Compact character count, so a chatty job cannot widen the listing. */
-function formatJobOutputChars(job: PwshJob): string {
+export function formatJobOutputChars(job: PwshJob): string {
   const chars = job.outputChars ?? job.output.length;
   if (chars < 1000) return `${chars} chars`;
   if (chars < 1_000_000) return `${(chars / 1000).toFixed(1)}k chars`;

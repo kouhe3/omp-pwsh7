@@ -51,6 +51,7 @@ import {
   getJobsRuntime,
   setJobsChangedListener,
 } from "./jobs-runtime";
+import { installJobReminder } from "./job-reminder";
 import { createJobsSurface } from "./jobs-surface";
 import {
   TOOL_INTERRUPT_ABORT_REASON,
@@ -785,6 +786,9 @@ export function definePwshTool(pi: ExtensionAPI) {
       });
     },
   }).install();
+  // The footer count is for the human; a running job must also stay visible on
+  // every tool result, or the model forgets it and starts a duplicate.
+  installJobReminder(pi, (ctx) => getJobsRuntime(ctx));
   const z = pi.zod;
   // The effective settings instance carrying every config layer. Read once here
   // for the description, and per call for the switch itself, so a config edit
